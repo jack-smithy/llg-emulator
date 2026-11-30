@@ -269,7 +269,11 @@ def softest_curvature(
         def apply_A(v, keep_graph):
             v = project(v)
             (dh_theta,) = torch.autograd.grad(
-                h_theta, m, grad_outputs=v, retain_graph=True, create_graph=keep_graph
+                h_theta,
+                m,
+                grad_outputs=v,
+                retain_graph=True,
+                create_graph=keep_graph,
             )
             m_dot_h_v = m_dot_h if keep_graph else m_dot_h.detach()
             return project(

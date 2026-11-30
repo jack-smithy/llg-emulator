@@ -9,12 +9,16 @@ E_theta (model.py) must cancel it, and every state must be a minimum, not a sadd
 kappa the softest curvature of the coarse energy at m (physics.softest_curvature), both averaged over
 the magnet's cells. Batches mix the geometries data.GEOMETRIES: every state is padded with air to the
 largest grid (data.StoredStates), which changes nothing in the physics or the learned energy. No
-relaxation is needed to train. At the end the model rolls out the valid and test loops of every
-geometry (rollout.evaluate).
+relaxation is needed to train. Every --select-every steps, and at the last step, the model rolls out the
+valid loops of every geometry (rollout.evaluate); the weights with the lowest valid loop error so far are
+model.pt. Torque and stability only constrain the data states, and long runs can fall into spurious
+minima elsewhere, so the best weights are often not the last. At the end those weights roll out the test
+loops.
 
     python train.py RUN --coarsen 2 --steps 10000 --seed 0       (one long job: scripts/train.slrm)
 
-Writes results/RUN/{args.json, log.json, model.pt, rollout_valid.json, rollout_test.json}.
+Writes results/RUN/{args.json, log.json, model.pt (the best weights), rollout_valid.json (of the best
+weights), rollout_test.json}.
 """
 
 import argparse
@@ -96,8 +100,15 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--lambda-stability", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--select-every",
+        type=int,
+        default=2500,
+        help="steps between valid rollouts that pick the best weights (G1+G2+G3 at 100 nm: ~30-45 min each)",
+    )
 
     args = parser.parse_args()
+    assert args.select_every % LOG_EVERY == 0, f"--select-every must be a multiple of {LOG_EVERY}"
 
     run_dir = Path("results", args.run)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -141,6 +152,7 @@ def main():
         milestones=[WARMUP_STEPS],
     )
     log, window = [], []
+    best = {"loop_error": math.inf, "step": None}
 
     for step, batch in zip(range(1, args.steps + 1), forever(loader)):
         window.append(
@@ -162,23 +174,37 @@ def main():
                 for name in window[0]
             }
             window = []
+            if step % args.select_every == 0 or step == args.steps:
+                model.eval()
+                valid, _ = rollout.evaluate(model, GEOMETRIES, args.coarsen, "valid")
+                model.train()
+                entry |= {
+                    key: value
+                    for key, value in valid.items()
+                    if key.startswith("loop_error")
+                }
+                # NaN (a rollout that diverged) never counts as best
+                if valid["loop_error"] < best["loop_error"]:
+                    best = {"loop_error": valid["loop_error"], "step": step}
+                    torch.save(model.state_dict(), run_dir / "model.pt")
+                    (run_dir / "rollout_valid.json").write_text(json.dumps(valid))
+                entry["best_step"] = best["step"]
             log.append(entry)
             print(entry, flush=True)
             (run_dir / "log.json").write_text(json.dumps(log, indent=1))
 
-    # saved before the rollouts, so a failing rollout cannot lose the trained model
-    torch.save(model.state_dict(), run_dir / "model.pt")
+    if best["step"] is None:  # every valid rollout diverged: keep the last weights rather than none
+        print("no valid rollout was finite: model.pt holds the last weights", flush=True)
+        torch.save(model.state_dict(), run_dir / "model.pt")
+    model.load_state_dict(torch.load(run_dir / "model.pt", map_location=DEVICE))
     model.eval()
-    loop_errors = {}
-    for split in ("valid", "test"):
-        report, _ = rollout.evaluate(model, GEOMETRIES, args.coarsen, split)
-        (run_dir / f"rollout_{split}.json").write_text(json.dumps(report))
-        loop_errors[split] = {
-            key: round(value, 4)
-            for key, value in report.items()
-            if key.startswith("loop_error")
-        }
-    print(f"loop errors: {loop_errors}", flush=True)
+    test, _ = rollout.evaluate(model, GEOMETRIES, args.coarsen, "test")
+    test["selected_step"] = best["step"]
+    (run_dir / "rollout_test.json").write_text(json.dumps(test))
+    print(
+        f"best weights at step {best['step']}: valid {best['loop_error']:.4f}, test {test['loop_error']:.4f}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

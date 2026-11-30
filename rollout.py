@@ -20,7 +20,7 @@ import torch
 
 from data import GEOMETRIES, coarse_grid, load_loops
 from datagen import A, Ms
-from model import WallEnergy
+from model import LegacyWallEnergy, WallEnergy
 from physics import DEVICE, KD, DemagField, ExchangeField, NoCorrection, relax
 
 
@@ -86,11 +86,13 @@ def evaluate(
     return report, states
 
 
-def load_run(run_dir: Path) -> tuple[WallEnergy, dict]:
-    """A trained run's model (model.pt) and its arguments (args.json)."""
+def load_run(run_dir: Path) -> tuple[WallEnergy | LegacyWallEnergy, dict]:
+    """A trained run's model (model.pt) and its arguments (args.json); runs marked "legacy" in
+    args.json load into the pre-refactor network."""
     args = json.loads((run_dir / "args.json").read_text())
     _, dx = coarse_grid(GEOMETRIES[0], args["coarsen"])
-    model = WallEnergy(Kd=KD, V=math.prod(dx), Ms=Ms).to(DEVICE)
+    model_class = LegacyWallEnergy if args.get("legacy") else WallEnergy
+    model = model_class(Kd=KD, V=math.prod(dx), Ms=Ms).to(DEVICE)
     model.load_state_dict(torch.load(run_dir / "model.pt", map_location=DEVICE))
     return model.eval(), args
 

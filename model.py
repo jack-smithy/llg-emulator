@@ -74,3 +74,39 @@ class WallEnergy(nn.Module):
             )
 
         return -dE_dm / (mu_0 * self.Ms * self.V)
+
+    def forward(self, m: Tensor, mask: Tensor | None = None) -> Tensor:
+        return self.field(m=m, mask=mask)
+
+
+class LegacyWallEnergy(nn.Module):
+    """The learned energy before the ResNet3d refactor (commit fff0851): three 3x3x3 convolutions with
+    replicate padding and SiLU, a pointwise projection. Runs trained with it (results/<run>/args.json
+    with "legacy": true, e.g. the G1 50 nm run g1_base_50nm) load into this class. No padding mask:
+    use it only on unpadded grids (rollouts, big domains), not in train.py."""
+
+    def __init__(self, Kd: float, V: float, Ms: float):
+        super().__init__()
+        self.cnn = nn.Sequential(
+            nn.Conv3d(3, 32, kernel_size=3, padding=1, padding_mode="replicate"),
+            nn.SiLU(),
+            nn.Conv3d(32, 32, kernel_size=3, padding=1, padding_mode="replicate"),
+            nn.SiLU(),
+            nn.Conv3d(32, 32, kernel_size=3, padding=1, padding_mode="replicate"),
+            nn.SiLU(),
+            nn.Conv3d(32, 1, kernel_size=1, bias=False),
+        )
+        self.Kd = Kd
+        self.V = V
+        self.Ms = Ms
+
+    def field(self, m: Tensor, mask: Tensor | None = None) -> Tensor:
+        """h_theta = -dE/dm / (mu0 Ms V): m (B, X, Y, Z, 3) -> (B, X, Y, Z, 3) [A/m]."""
+        assert mask is None, "LegacyWallEnergy has no padding mask"
+        create_graph = torch.is_grad_enabled()
+        with torch.enable_grad():
+            if not m.requires_grad:
+                m = m.detach().requires_grad_()
+            energy = self.Kd * self.V * self.cnn(m.permute(0, 4, 1, 2, 3)).sum()
+            (dE_dm,) = torch.autograd.grad(outputs=energy, inputs=m, create_graph=create_graph)
+        return -dE_dm / (mu_0 * self.Ms * self.V)

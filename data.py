@@ -25,7 +25,9 @@ def loop_files(geometry: str, split: str) -> list[Path]:
 
 def coarse_grid(geometry: str, factor: int) -> tuple[list[int], list[float]]:
     """Cells and cell size [m] of a geometry after block-averaging the stored data by factor."""
-    with h5py.File(loop_files(geometry, "train")[0]) as f:
+    # the first file of any split: a geometry kept for testing only has no train split
+    files = loop_files(geometry, "train") or loop_files(geometry, "valid") or loop_files(geometry, "test")
+    with h5py.File(files[0]) as f:
         n, dx = list(f["m"].shape[1:4]), float(f.attrs["dx"])  # type: ignore
     assert all(k % factor == 0 for k in n), (
         f"{factor} does not divide the stored grid {n} of {geometry}"
@@ -55,7 +57,7 @@ class StoredStates(Dataset):
 
         shape, dx = zip(*[coarse_grid(geometry, factor) for geometry in geometries])
         self.shape = np.max(shape, axis=0).tolist()
-        assert all(d == dx[0] for d in dx)
+        assert all(np.allclose(d, dx[0], rtol=1e-9) for d in dx), f"the geometries have different cell sizes: {dx}"  # up to float rounding
         self.dx = dx[0]  # coarse cell size [m] along x, y, z
 
     def __len__(self):

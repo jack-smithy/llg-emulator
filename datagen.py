@@ -38,9 +38,9 @@ geometries_um = {
     "G4": [4, 4, 0.8],  # wider
     "G5": [4, 2, 1.6],  # thicker
     "G6": [6, 3, 1.2],  # largest
-    "C": [1, 0.5, 0.4],  # the check of 10 nm against 5 nm cells before production
+    "G7": [2, 0.2, 0.1],  # square hysteresis
 }
-splits = ["train", "valid", "test"]
+splits = ["train", "valid"]
 
 
 def setup(n, dx, material, m0):
@@ -74,15 +74,16 @@ def grid(geometry, dx) -> list[int]:
     n = []
     for size in geometries_um[geometry]:
         cells = size * 1e-6 / dx
-        assert abs(cells - round(cells)) < 1e-6, f"dx = {dx} m does not divide {size} um"
+        assert abs(cells - round(cells)) < 1e-6, (
+            f"dx = {dx} m does not divide {size} um"
+        )
         n.append(round(cells))
     return n
 
 
 def draw_config(rng: np.random.Generator, n, p_zero_start, p_oop):
-    # field axis, field values and initial magnetisation of one loop on a grid of n cells
+    # field axis, field values and initial magnetisation of one loop on a grid of n cells:
 
-    # loop axis
     sweep_axis = random_direction(rng) if rng.random() < p_oop else random_axis(rng)
 
     # external field values and init magnetization
@@ -134,7 +135,18 @@ def block_average(m, block):
 
 
 def simulate(
-    m0, n, dx, field_values, minimizer, external, material, rng, kick, maxiter, dm_tol, store_block
+    m0,
+    n,
+    dx,
+    field_values,
+    minimizer,
+    external,
+    material,
+    rng,
+    kick,
+    maxiter,
+    dm_tol,
+    store_block,
 ):
     """One quasi-static hysteresis loop on n cells of size dx [m]: minimise the energy at each field
     value in turn.
@@ -183,36 +195,18 @@ def save_loop(path, dx, fine_dx, axis, field_values, m):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Quasi-static hysteresis loops of one geometry.")
+    parser = argparse.ArgumentParser()
     parser.add_argument("geometry", choices=list(geometries_um))
     parser.add_argument("--split", choices=splits, default="train")
     parser.add_argument("--n-samples", type=int, default=24, help="number of loops")
-    parser.add_argument(
-        "--first-index",
-        type=int,
-        default=0,
-        help="index of the first loop: parallel workers on one split take disjoint ranges",
-    )
-    parser.add_argument("--dx", type=float, default=10e-9, help="[m] simulated cell size")
-    parser.add_argument(
-        "--store-block",
-        type=int,
-        default=5,
-        help="store averages over blocks of this many cells cubed (5: 50 nm at dx 10 nm)",
-    )
-    parser.add_argument(
-        "--maxiter", type=int, default=10000, help="MinimizerBB iterations per field step at most"
-    )
-    parser.add_argument(
-        "--dm-tol", type=float, default=10, help="[A/m] MinimizerBB convergence tolerance"
-    )
-    parser.add_argument(
-        "--kick", type=float, default=0.01, help="[rad] random tilt of m before each field step"
-    )
+    parser.add_argument("--first-index", type=int, default=0)
+    parser.add_argument("--dx", type=float, default=10e-9)
+    parser.add_argument("--store-block", type=int, default=5)
+    parser.add_argument("--maxiter", type=int, default=10000)
+    parser.add_argument("--dm-tol", type=float, default=10)
+    parser.add_argument("--kick", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument(
-        "--out-dir", type=Path, default=Path("datasets"), help="writes OUT_DIR/GEOMETRY/SPLIT/loop_NN.h5"
-    )
+    parser.add_argument("--out-dir", type=Path, default=Path("datasets"))
     args = parser.parse_args()
 
     n = grid(args.geometry, args.dx)
@@ -234,7 +228,9 @@ def main():
     for i in range(args.first_index, args.first_index + args.n_samples):
         # one generator per loop, so a loop is the same however the indices are shared out over
         # workers, and different for every geometry and split
-        rng = np.random.default_rng([args.seed, geometry_number, splits.index(args.split), i])
+        rng = np.random.default_rng(
+            [args.seed, geometry_number, splits.index(args.split), i]
+        )
 
         cfg = draw_config(rng=rng, n=n, p_zero_start=0.5, p_oop=0.25)
 
