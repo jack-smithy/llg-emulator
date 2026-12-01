@@ -12,6 +12,7 @@ dependencies = [
     "neuraloperator>=2.0.0",
     "the-well==1.2.0",
     "torch>=2.13.0",
+    "vape4d>=0.2.7",
 ]
 
 [dependency-groups]

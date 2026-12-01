@@ -29,6 +29,8 @@ main.out
 main.pdf
 
 datasets/
+datasets-small/
+datasets-debug/
 logs/
 experiments/
 paper/
