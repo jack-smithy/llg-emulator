@@ -1,0 +1,16 @@
+#!/bin/bash
+#SBATCH --gres=gpu:a100:1
+#SBATCH -c 4
+#SBATCH -t 16:00:00
+#SBATCH -o logs/datagen-%j.out
+
+uv run datagen_restricted.py \
+    --split valid \
+    --field-steps 201 \
+    --n-samples 24 \
+    --first-index 0 \
+    --maxiter 10000 \
+    --dm-tol 10 \
+    --kick 0.01 \
+    --seed 2 \
+    --out-dir datasets-restricted
