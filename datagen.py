@@ -1,8 +1,8 @@
-"""Quasi-static hysteresis loops of NiFe blocks, one HDF5 file per loop (save_loop), one folder per geometry:
+"""Quasi-static hysteresis loops of NiFe blocks, one HDF5 file per loop (save_loop), one folder per split:
 
     python datagen.py G2 --split train --n-samples 24
 
-writes datasets/G2/train/loop_00.h5 ... loop_23.h5. Each loop draws its own
+writes datasets/train/G2_loop_00.h5 ... G2_loop_23.h5. Each loop draws its own
 field axis and start (draw_config) from a generator seeded by geometry, split and loop index.
 """
 
@@ -222,7 +222,7 @@ def main():
     external = ExternalField()
     minimizer = MinimizerBB(terms=[demag, exchange, external])
 
-    out_dir = args.out_dir / args.geometry / args.split
+    out_dir = args.out_dir / args.split
     out_dir.mkdir(parents=True, exist_ok=True)
     geometry_number = list(geometries_um).index(args.geometry)
     for i in range(args.first_index, args.first_index + args.n_samples):
@@ -251,7 +251,7 @@ def main():
             store_block=args.store_block,
         )
 
-        path = out_dir / f"loop_{i:02d}.h5"
+        path = out_dir / f"{args.geometry}_loop_{i:02d}.h5"
         save_loop(
             path,
             dx=args.dx * args.store_block,

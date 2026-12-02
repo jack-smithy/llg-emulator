@@ -1,0 +1,17 @@
+#!/bin/bash
+#SBATCH --gres=gpu:a100:1
+#SBATCH -o logs/%x-%j.out
+# Overfitting test: train on one loop (datasets-overfit: train = valid = datasets/train/G1_loop_00.h5),
+# then roll that loop out. Three runs in parallel (the 20x10x4 grid leaves an A100 mostly idle).
+#   sbatch -t 2:55:00 --comment=slice-sized -J overfit scripts/overfit.slrm
+run() {
+    name=$1; shift
+    { .venv/bin/python train.py "$name" --datasets datasets-overfit --epochs 600 --val-every 50 "$@" \
+      && .venv/bin/python rollout.py "$name" --split train --states; } > "logs/$name-$SLURM_JOB_ID.out" 2>&1
+}
+run ovf_plain & p1=$!
+run ovf_tied --model tied & p2=$!
+run ovf_lam0 --lambda-stability 0 & p3=$!
+rc=0
+for p in $p1 $p2 $p3; do wait $p || rc=1; done
+exit $rc

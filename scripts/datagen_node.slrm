@@ -1,7 +1,7 @@
 #!/bin/bash
 # TEMPLATE for the 4 x H100 cluster (not gto4): adapt the #SBATCH lines (GPU request syntax,
 # partition, account). One node, 4 workers (one per GPU), each running PER_WORKER loops of one
-# geometry and split into datasets/<GEOMETRY>/<SPLIT>:
+# geometry and split into datasets/<SPLIT>/<GEOMETRY>_loop_NN.h5:
 #   sbatch scripts/datagen_node.slrm GEOMETRY SPLIT FIRST PER_WORKER
 # Worker k runs loops FIRST + k * PER_WORKER ... FIRST + (k + 1) * PER_WORKER - 1, so "G2 train 0 12"
 # runs loops 0-47, and G6's train split is two jobs, "G6 train 0 6" and "G6 train 24 6".

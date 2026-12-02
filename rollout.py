@@ -4,10 +4,11 @@ compared with the stored truth. Errors can accumulate and switching can happen a
     python rollout.py RUN [--split test] [--states]                     a trained run (results/RUN)
     python rollout.py coarse --coarsen 2 [--split test] [--states]      coarse physics alone
 
-Both default to data.GEOMETRIES; --geometries G1 G3 picks others (e.g. a geometry held out of training).
-Writes results/RUN/rollout_<split>_<geometries>.json (loop error per loop: mean |<m>_model - <m>_truth|
-along the field axis) and, with --states, results/RUN/rollout_<split>_<geometries>.npz with every
-coarse state; coarse physics writes to results/coarse_<cell size>nm/.
+Both read the loops of <datasets>/<split> (--datasets, default the run's). Writes
+results/RUN/rollout_<split>.json (loop error per loop: mean |<m>_model - <m>_truth| along the field
+axis, per geometry, the prefix of the loop's file name, and their mean) and, with --states,
+results/RUN/rollout_<split>.npz with every coarse state; coarse physics writes to
+results/coarse_<cell size>nm/.
 """
 
 import argparse
@@ -18,15 +19,14 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from data import GEOMETRIES, coarse_grid, load_loops
+from data import coarse_grid, load_loop, loop_files
 from datagen import A, Ms
 from model import LegacyWallEnergy, WallEnergy
 from physics import DEVICE, KD, DemagField, ExchangeField, NoCorrection, relax
 
 
-def coarse_terms(geometry: str, factor: int) -> tuple[DemagField, ExchangeField]:
-    """Demag and exchange on a geometry's coarse grid."""
-    n, dx = coarse_grid(geometry, factor)
+def coarse_terms(n: list[int], dx: list[float]) -> tuple[DemagField, ExchangeField]:
+    """Demag and exchange on a coarse grid of n cells of size dx [m]."""
     return DemagField(n=n, dx=dx, Ms=Ms, device=DEVICE), ExchangeField(
         dx=dx, A=A, Ms=Ms
     )
@@ -51,38 +51,37 @@ def mean_along(states: torch.Tensor, axis: np.ndarray) -> np.ndarray:
 
 
 def evaluate(
-    model, geometries: list[str], factor: int, split: str, keep_states: bool = False
+    model, datasets: str | Path, factor: int, split: str, keep_states: bool = False
 ) -> tuple[dict, dict]:
-    """Roll out every loop of the split on every geometry: a report (loop errors, convergence, the
-    curves) and, with keep_states, the states as float16 arrays keyed by loop."""
+    """Roll out every loop of the split: a report (loop errors, convergence, the curves) and, with
+    keep_states, the states as float16 arrays keyed by loop. loop_error_<G> is the mean over the
+    loops of geometry G (the file name's prefix), loop_error the mean over geometries, so that every
+    geometry weighs equally, however many loops it has."""
     report: dict = {"loops": {}}
-    states = {}
-    for geometry in geometries:
-        demag_field, exchange_field = coarse_terms(geometry, factor)
-        errors = []
-        for loop in load_loops(geometry, split, factor):
-            predicted, converged = rollout(
-                model, demag_field, exchange_field, loop["m"][0], loop["fields"]
-            )
-            truth_curve = mean_along(loop["m"], loop["axis"])
-            model_curve = mean_along(predicted, loop["axis"])
-            errors.append(float(np.abs(model_curve - truth_curve).mean()))
-            report["loops"][loop["name"]] = {
-                "loop_error": errors[-1],
-                "converged": float(converged.float().mean()),
-                "field_along_axis": (
-                    loop["fields"].cpu().numpy() @ loop["axis"]
-                ).tolist(),  # [A/m]
-                "truth": truth_curve.tolist(),
-                "model": model_curve.tolist(),
-            }
-            if keep_states:
-                states[loop["name"]] = predicted.cpu().numpy().astype(np.float16)
-        report[f"loop_error_{geometry}"] = float(np.mean(errors))
-    # every geometry weighs equally, however many loops it has
-    report["loop_error"] = float(
-        np.mean([report[f"loop_error_{g}"] for g in geometries])
-    )
+    states, errors, terms = {}, {}, {}
+    for path in loop_files(datasets, split):
+        n, dx = coarse_grid(path, factor)
+        if tuple(n) not in terms:  # one demag tensor per grid
+            terms[tuple(n)] = coarse_terms(n, dx)
+        demag_field, exchange_field = terms[tuple(n)]
+        loop = load_loop(path, factor)
+        predicted, converged = rollout(model, demag_field, exchange_field, loop["m"][0], loop["fields"])
+        truth_curve = mean_along(loop["m"], loop["axis"])
+        model_curve = mean_along(predicted, loop["axis"])
+        error = float(np.abs(model_curve - truth_curve).mean())
+        errors.setdefault(path.stem.split("_")[0], []).append(error)
+        report["loops"][loop["name"]] = {
+            "loop_error": error,
+            "converged": float(converged.float().mean()),
+            "field_along_axis": (loop["fields"].cpu().numpy() @ loop["axis"]).tolist(),  # [A/m]
+            "truth": truth_curve.tolist(),
+            "model": model_curve.tolist(),
+        }
+        if keep_states:
+            states[loop["name"]] = predicted.cpu().numpy().astype(np.float16)
+    for geometry, values in sorted(errors.items()):
+        report[f"loop_error_{geometry}"] = float(np.mean(values))
+    report["loop_error"] = float(np.mean([np.mean(values) for values in errors.values()]))
     return report, states
 
 
@@ -90,9 +89,12 @@ def load_run(run_dir: Path) -> tuple[WallEnergy | LegacyWallEnergy, dict]:
     """A trained run's model (model.pt) and its arguments (args.json); runs marked "legacy" in
     args.json load into the pre-refactor network."""
     args = json.loads((run_dir / "args.json").read_text())
-    _, dx = coarse_grid(GEOMETRIES[0], args["coarsen"])
-    model_class = LegacyWallEnergy if args.get("legacy") else WallEnergy
-    model = model_class(Kd=KD, V=math.prod(dx), Ms=Ms).to(DEVICE)
+    _, dx = coarse_grid(loop_files(args["datasets"], "train")[0], args["coarsen"])
+    if args.get("legacy"):
+        model = LegacyWallEnergy(Kd=KD, V=math.prod(dx), Ms=Ms)
+    else:
+        model = WallEnergy(Kd=KD, V=math.prod(dx), Ms=Ms, tied=args.get("model") == "tied")
+    model = model.to(DEVICE)
     model.load_state_dict(torch.load(run_dir / "model.pt", map_location=DEVICE))
     return model.eval(), args
 
@@ -104,7 +106,7 @@ def main():
     parser.add_argument(
         "run", help="a run name under results/, or 'coarse' for coarse physics alone"
     )
-    parser.add_argument("--geometries", nargs="+", default=GEOMETRIES)
+    parser.add_argument("--datasets", help="default: the run's; for coarse: datasets")
     parser.add_argument(
         "--coarsen", type=int, help="needed for coarse; default: the run's"
     )
@@ -117,23 +119,21 @@ def main():
     if args.run == "coarse":
         assert args.coarsen is not None, "coarse physics needs --coarsen"
         model, factor = NoCorrection(), args.coarsen
-        _, dx = coarse_grid(args.geometries[0], factor)
+        datasets = args.datasets or "datasets"
+        _, dx = coarse_grid(loop_files(datasets, args.split)[0], factor)
         run_dir = Path("results", f"coarse_{dx[0] * 1e9:.0f}nm")
     else:
         run_dir = Path("results", args.run)
         model, run_args = load_run(run_dir)
         factor = args.coarsen or run_args["coarsen"]
+        datasets = args.datasets or run_args["datasets"]
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    report, states = evaluate(
-        model, args.geometries, factor, args.split, keep_states=args.states
-    )
-    tag = "_".join(args.geometries)
-    (run_dir / f"rollout_{args.split}_{tag}.json").write_text(json.dumps(report))
+    report, states = evaluate(model, datasets, factor, args.split, keep_states=args.states)
+    (run_dir / f"rollout_{args.split}.json").write_text(json.dumps(report))
     if args.states:
         np.savez(
-            run_dir / f"rollout_{args.split}_{tag}.npz",
-            **{k.replace("/", "__"): v for k, v in states.items()},
+            run_dir / f"rollout_{args.split}.npz", **states,
         )
     print({k: round(v, 4) for k, v in report.items() if k.startswith("loop_error")})
 

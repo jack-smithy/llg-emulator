@@ -209,6 +209,39 @@ def relax(
     return m, torque.abs().amax(dims) < DM_TOL
 
 
+def relax_unrolled(
+    model,
+    demag_field,
+    exchange_field,
+    m: Tensor,
+    h_ext: Tensor,
+    mask: Tensor | None,
+    steps: int,
+    grad_steps: int,
+) -> Tensor:
+    """steps BB steps of relax() from m, the last grad_steps of them differentiable in theta (truncated
+    backpropagation; the step sizes tau are detached). No convergence stop except per sample, as in relax()."""
+    dims = (1, 2, 3, 4)
+    differentiable = torch.is_grad_enabled()
+    tau = torch.full((m.shape[0], 1, 1, 1), TAU_START, device=m.device)
+    with torch.no_grad():
+        h = effective_field(model, demag_field, exchange_field, m, h_ext, mask)
+    for i in range(steps):
+        if differentiable and i >= steps - grad_steps:  # the field again, with its graph in theta and m
+            h = effective_field(model, demag_field, exchange_field, m, h_ext, mask)
+        torque = torch.linalg.cross(m, torch.linalg.cross(m, h))
+        converged = torque.detach().abs().amax(dims) < DM_TOL
+        m_new = torch.where(converged[:, None, None, None, None], m, midpoint(m, h, tau))
+        with torch.no_grad():  # the next field and BB step size, as in relax()
+            h = effective_field(model, demag_field, exchange_field, m_new, h_ext, mask)
+            torque_new = torch.linalg.cross(m_new, torch.linalg.cross(m_new, h))
+            s, y = m_new - m, torque_new - torque
+            tau = (s * s).sum(dims) / (s * y).sum(dims) if i % 2 == 0 else (s * y).sum(dims) / (y * y).sum(dims)
+            tau = torch.where(torch.isfinite(tau), tau, TAU_START).abs().clamp(TAU_MIN, TAU_MAX)[:, None, None, None]
+        m = m_new
+    return m
+
+
 def lanczos_softest(apply_A, v0: Tensor, n_steps: int) -> Tensor:
     """Ritz vector of the smallest eigenvalue of the symmetric operator apply_A, per sample, from the
     n_steps Krylov space of v0 (Lanczos with full reorthogonalisation): v0 (B, ...) -> (B, ...)."""

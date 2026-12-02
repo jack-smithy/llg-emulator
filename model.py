@@ -11,7 +11,7 @@ from magnumnp.common.constants import mu_0
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from nn.arch import ResNet3d
+from nn.arch import ResNet3d, TiedResNet3d
 from nn.layers import Activation
 
 
@@ -31,18 +31,32 @@ class WallEnergy(nn.Module):
         hidden_layers: int = 2,
         kernel_size: int = 3,
         activation: Activation = F.gelu,
+        tied: bool = False,
+        hidden_fields: int = 1,
     ):
+        """tied: the weight-tied TiedResNet3d with hidden_fields * 48 channels instead of ResNet3d, so
+        that the energy has the symmetry of the coarse physics (cube rotations and reflections, m -> -m)."""
         super().__init__()
-        self.cnn = ResNet3d(
-            in_channels=3,
-            hidden_channels=hidden_channels,
-            out_channels=1,
-            num_hidden_layers=hidden_layers,
-            kernel_size=kernel_size,
-            activation=activation,  # smooth: training differentiates h = -dE/dm once more
-            use_norm=False,  # GroupNorm over all cells would make the energy non-local
-            zero_projection_layer=True,
-        )
+        if tied:
+            self.cnn = TiedResNet3d(
+                hidden_fields=hidden_fields,
+                out_channels=1,
+                num_hidden_layers=hidden_layers,
+                kernel_size=kernel_size,
+                activation=activation,
+                zero_projection_layer=True,
+            )
+        else:
+            self.cnn = ResNet3d(
+                in_channels=3,
+                hidden_channels=hidden_channels,
+                out_channels=1,
+                num_hidden_layers=hidden_layers,
+                kernel_size=kernel_size,
+                activation=activation,  # smooth: training differentiates h = -dE/dm once more
+                use_norm=False,  # GroupNorm over all cells would make the energy non-local
+                zero_projection_layer=True,
+            )
         self.Kd = Kd
         self.V = V
         self.Ms = Ms

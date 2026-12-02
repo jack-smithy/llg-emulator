@@ -1,0 +1,22 @@
+#!/bin/bash
+#SBATCH --gres=gpu:a100:1
+#SBATCH -o logs/%x-%j.out
+# Roll out several runs on the per-geometry splits of datasets-parts/ (symlinks into datasets/), all in parallel
+# on one A100 (rollouts of small grids leave it mostly idle). One process per run and part, each writes
+# results/RUN/rollout_<part>.json/.npz; 'coarse' is coarse physics alone (results/coarse_100nm).
+#   sbatch -t 2:55:00 --comment=slice-sized -J roll_test scripts/rollout_parts.slrm test "plain_s1 tied_s1 coarse"
+split=$1; runs=$2
+export OMP_NUM_THREADS=1
+pids=()
+for run in $runs; do
+    for part in datasets-parts/${split}_*; do
+        part=$(basename "$part")
+        extra=""; [ "$run" = coarse ] && extra="--coarsen 2"
+        .venv/bin/python rollout.py "$run" $extra --datasets datasets-parts --split "$part" --states \
+            > "logs/roll-$run-$part-$SLURM_JOB_ID.out" 2>&1 &
+        pids+=($!)
+    done
+done
+rc=0
+for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
+exit $rc

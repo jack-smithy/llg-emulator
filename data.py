@@ -1,7 +1,8 @@
-"""The stored truth on the coarse grid. One HDF5 file per loop, datasets/<geometry>/<split>/loop_NN.h5
+"""The stored truth on the coarse grid. One HDF5 file per loop, <datasets>/<split>/<geometry>_loop_NN.h5
 (datagen.save_loop): m (T, X, Y, Z, 3), block averages on the stored grid; B (T, 3) [T]; attributes
-dx, fine_dx, Ms, A, axis. On the coarse grid every cell is block-averaged by a factor and renormalised
-to |m| = 1."""
+dx, fine_dx, Ms, A, axis; optionally dm_max (T,), the solver's last |dm/dt| per step. A split mixes
+geometries, so loops can have different grids, but every loop has the same stored cell size. On the
+coarse grid every cell is block-averaged by a factor and renormalised to |m| = 1."""
 
 from pathlib import Path
 
@@ -15,23 +16,18 @@ from torch.utils.data import Dataset
 
 from physics import DEVICE
 
-DATASETS = Path("datasets")
-GEOMETRIES = ["G1", "G2", "G3"]  # the training geometries, folders under DATASETS
+MAX_DM = 100  # StoredStates keeps the states whose stored dm_max (the solver's last step) is at most this
 
 
-def loop_files(geometry: str, split: str) -> list[Path]:
-    return sorted(Path(DATASETS, geometry, split).glob("*.h5"))
+def loop_files(datasets: str | Path, split: str) -> list[Path]:
+    return sorted(Path(datasets, split).glob("*.h5"))
 
 
-def coarse_grid(geometry: str, factor: int) -> tuple[list[int], list[float]]:
-    """Cells and cell size [m] of a geometry after block-averaging the stored data by factor."""
-    # the first file of any split: a geometry kept for testing only has no train split
-    files = loop_files(geometry, "train") or loop_files(geometry, "valid") or loop_files(geometry, "test")
-    with h5py.File(files[0]) as f:
+def coarse_grid(path: Path, factor: int) -> tuple[list[int], list[float]]:
+    """Cells and cell size [m] of a loop's grid after block-averaging the stored data by factor."""
+    with h5py.File(path) as f:
         n, dx = list(f["m"].shape[1:4]), float(f.attrs["dx"])  # type: ignore
-    assert all(k % factor == 0 for k in n), (
-        f"{factor} does not divide the stored grid {n} of {geometry}"
-    )
+    assert all(k % factor == 0 for k in n), f"{factor} does not divide the stored grid {n} of {path}"
     return [k // factor for k in n], [dx * factor] * 3
 
 
@@ -42,23 +38,29 @@ def coarsen(m: Tensor, factor: int) -> Tensor:
 
 
 class StoredStates(Dataset):
-    """Every stored state of every loop of the geometries, on the coarse grid, padded with m = 0 at the
+    """Every stored state of every loop of a split, on the coarse grid, padded with m = 0 at the
     high-index ends to the largest grid among them, so that batches can mix geometries. A sample:
     {"m": (X, Y, Z, 3), "mask": (X, Y, Z), 1 in the magnet and 0 in the padding, "h_ext": (3,) [A/m]},
-    the relaxed fine state at its applied field."""
+    the relaxed fine state at its applied field. States with a stored dm_max above max_dm are left out."""
 
-    def __init__(self, geometries: list[str], split: str, factor: int):
+    def __init__(self, datasets: str | Path, split: str, factor: int, max_dm: float = MAX_DM):
         self.factor = factor
         self.states = []  # (file, step)
-        for geometry in geometries:
-            for path in loop_files(geometry, split):
-                with h5py.File(path) as f:
-                    self.states += [(path, t) for t in range(f["m"].shape[0])]  # type: ignore
+        shapes, dxs = [], []
+        for path in loop_files(datasets, split):
+            with h5py.File(path) as f:
+                steps = range(f["m"].shape[0])  # type: ignore
+                if "dm_max" in f:  # skip the states the solver did not relax
+                    steps = np.flatnonzero(f["dm_max"][:] <= max_dm)  # type: ignore
+            self.states += [(path, int(t)) for t in steps]
+            n, dx = coarse_grid(path, factor)
+            shapes.append(n)
+            dxs.append(dx)
+        assert self.states, f"no loops in {Path(datasets, split)}"
 
-        shape, dx = zip(*[coarse_grid(geometry, factor) for geometry in geometries])
-        self.shape = np.max(shape, axis=0).tolist()
-        assert all(np.allclose(d, dx[0], rtol=1e-9) for d in dx), f"the geometries have different cell sizes: {dx}"  # up to float rounding
-        self.dx = dx[0]  # coarse cell size [m] along x, y, z
+        self.shape = np.max(shapes, axis=0).tolist()
+        assert all(np.allclose(d, dxs[0], rtol=1e-9) for d in dxs), "the loops have different cell sizes"  # up to float rounding
+        self.dx = dxs[0]  # coarse cell size [m] along x, y, z
 
     def __len__(self):
         return len(self.states)
@@ -74,9 +76,7 @@ class StoredStates(Dataset):
         return {"m": m, "mask": mask, "h_ext": h_ext}
 
 
-def load_fields(
-    path: str | Path, t: int | slice, device
-) -> tuple[Tensor, Tensor, np.ndarray]:
+def load_fields(path: str | Path, t: int | slice, device) -> tuple[Tensor, Tensor, np.ndarray]:
     """The stored m and applied field h_ext [A/m] at step(s) t, and the loop's field axis (3,).
     t an int: m (X, Y, Z, 3), h_ext (3,); t a slice: m (T, X, Y, Z, 3), h_ext (T, 3). float32, as
     the model: a float64 field would turn m float64 in the relaxation."""
@@ -87,18 +87,8 @@ def load_fields(
     return m, h_ext, axis
 
 
-def load_loops(geometry: str, split: str, factor: int) -> list[dict]:
-    """Every loop of a split, unpadded: {"name", "m": coarse (T, X, Y, Z, 3), "fields": (T, 3) [A/m],
+def load_loop(path: Path, factor: int) -> dict:
+    """One whole loop, unpadded: {"name", "m": coarse (T, X, Y, Z, 3), "fields": (T, 3) [A/m],
     "axis": (3,)}. Loops from a random start have fewer steps than loops from saturation."""
-    loops = []
-    for path in loop_files(geometry, split):
-        m, h_ext, axis = load_fields(path=path, t=slice(None), device=DEVICE)
-        loops.append(
-            {
-                "name": f"{geometry}/{split}/{path.stem}",
-                "m": coarsen(m, factor),
-                "fields": h_ext,
-                "axis": axis,
-            }
-        )
-    return loops
+    m, h_ext, axis = load_fields(path=path, t=slice(None), device=DEVICE)
+    return {"name": path.stem, "m": coarsen(m, factor), "fields": h_ext, "axis": axis}
