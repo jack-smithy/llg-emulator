@@ -1,17 +1,29 @@
 #!/bin/bash
 #SBATCH --gres=gpu:a100:1
+#SBATCH -t 2:55:00
+#SBATCH --comment=slice-sized
 #SBATCH -o logs/%x-%j.out
-# Overfitting test: train on one loop (datasets-overfit: train = valid = datasets/train/G1_loop_00.h5),
-# then roll that loop out. Three runs in parallel (the 20x10x4 grid leaves an A100 mostly idle).
-#   sbatch -t 2:55:00 --comment=slice-sized -J overfit scripts/overfit.slrm
-run() {
-    name=$1; shift
-    { .venv/bin/python train.py "$name" --datasets datasets-overfit --epochs 600 --val-every 50 "$@" \
-      && .venv/bin/python rollout.py "$name" --split train --states; } > "logs/$name-$SLURM_JOB_ID.out" 2>&1
-}
-run ovf_plain & p1=$!
-run ovf_tied --model tied & p2=$!
-run ovf_lam0 --lambda-stability 0 & p3=$!
-rc=0
-for p in $p1 $p2 $p3; do wait $p || rc=1; done
-exit $rc
+# Overfit one loop, as a chain of <= 3 h links: fine-tune the run INIT with SCRIPT (default overfit.py,
+# or overfit_rollout.py), then roll the loop out.
+#   sbatch -J RUN scripts/overfit.slrm RUN INIT [SCRIPT]
+# Each link trains for at most 2 h 40 min. If the run is not done, the link submits the next one, but only
+# when it finished at least one new epoch (the script goes on from results/RUN/state.pt); when it is done,
+# it rolls the loop out. Fits a slice (checkpointed relaxations: a few GiB), hence links and slice-sized.
+
+run=$1; init=$2; script=${3:-overfit.py}
+epochs_done() { python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "results/$run/log.json" 2>/dev/null || echo 0; }
+
+before=$(epochs_done)
+timeout 160m .venv/bin/python "$script" "$run" "$init"
+rc=$?
+if [ $rc -eq 124 ]; then  # stopped by timeout: not done yet
+    if [ "$(epochs_done)" -gt "$before" ]; then
+        sbatch -J "$SLURM_JOB_NAME" scripts/overfit.slrm "$run" "$init" "$script"
+        exit 0
+    fi
+    echo "no new epoch in this link: the chain stops"
+    exit 1
+fi
+[ $rc -eq 0 ] || exit $rc
+.venv/bin/python rollout.py "$run" --split train --states
+exit $?

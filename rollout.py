@@ -45,6 +45,13 @@ def rollout(
     return torch.stack(states), torch.tensor(converged)
 
 
+def cosine_per_step(states: torch.Tensor, truth: torch.Tensor) -> np.ndarray:
+    """Mean over the magnet's cells of cos(m, m_truth) at every step: (T, X, Y, Z, 3) twice -> (T,).
+    The magnet is where the truth is a unit vector (coarse cells of air average to 0)."""
+    magnet = truth[0].norm(dim=-1) > 0.5
+    return (states.float() * truth.float()).sum(-1)[:, magnet].mean(-1).cpu().numpy()
+
+
 def mean_along(states: torch.Tensor, axis: np.ndarray) -> np.ndarray:
     """<m> along the field axis at every step: states (T, X, Y, Z, 3) -> (T,)."""
     return states.float().mean(dim=(1, 2, 3)).cpu().numpy() @ axis
@@ -53,12 +60,14 @@ def mean_along(states: torch.Tensor, axis: np.ndarray) -> np.ndarray:
 def evaluate(
     model, datasets: str | Path, factor: int, split: str, keep_states: bool = False
 ) -> tuple[dict, dict]:
-    """Roll out every loop of the split: a report (loop errors, convergence, the curves) and, with
-    keep_states, the states as float16 arrays keyed by loop. loop_error_<G> is the mean over the
-    loops of geometry G (the file name's prefix), loop_error the mean over geometries, so that every
-    geometry weighs equally, however many loops it has."""
+    """Roll out every loop of the split: a report (loop errors, cosines, convergence, the curves) and,
+    with keep_states, the states as float16 arrays keyed by loop. Per loop, loop_error is the mean
+    |<m>_model - <m>_truth| along the field axis and cosine the mean over steps and cells of
+    cos(m_model, m_truth). loop_error_<G> and cosine_<G> are the means over the loops of geometry G
+    (the file name's prefix), loop_error and cosine the means over geometries, so that every geometry
+    weighs equally, however many loops it has."""
     report: dict = {"loops": {}}
-    states, errors, terms = {}, {}, {}
+    states, errors, cosines, terms = {}, {}, {}, {}
     for path in loop_files(datasets, split):
         n, dx = coarse_grid(path, factor)
         if tuple(n) not in terms:  # one demag tensor per grid
@@ -69,9 +78,14 @@ def evaluate(
         truth_curve = mean_along(loop["m"], loop["axis"])
         model_curve = mean_along(predicted, loop["axis"])
         error = float(np.abs(model_curve - truth_curve).mean())
-        errors.setdefault(path.stem.split("_")[0], []).append(error)
+        cosine = cosine_per_step(predicted, loop["m"])
+        geometry = path.stem.split("_")[0]
+        errors.setdefault(geometry, []).append(error)
+        cosines.setdefault(geometry, []).append(float(cosine.mean()))
         report["loops"][loop["name"]] = {
             "loop_error": error,
+            "cosine": float(cosine.mean()),
+            "cosine_per_step": cosine.tolist(),
             "converged": float(converged.float().mean()),
             "field_along_axis": (loop["fields"].cpu().numpy() @ loop["axis"]).tolist(),  # [A/m]
             "truth": truth_curve.tolist(),
@@ -79,9 +93,10 @@ def evaluate(
         }
         if keep_states:
             states[loop["name"]] = predicted.cpu().numpy().astype(np.float16)
-    for geometry, values in sorted(errors.items()):
-        report[f"loop_error_{geometry}"] = float(np.mean(values))
-    report["loop_error"] = float(np.mean([np.mean(values) for values in errors.values()]))
+    for name, per_geometry in (("loop_error", errors), ("cosine", cosines)):
+        for geometry, values in sorted(per_geometry.items()):
+            report[f"{name}_{geometry}"] = float(np.mean(values))
+        report[name] = float(np.mean([np.mean(values) for values in per_geometry.values()]))
     return report, states
 
 
@@ -135,7 +150,7 @@ def main():
         np.savez(
             run_dir / f"rollout_{args.split}.npz", **states,
         )
-    print({k: round(v, 4) for k, v in report.items() if k.startswith("loop_error")})
+    print({k: round(v, 4) for k, v in report.items() if k != "loops"})
 
 
 if __name__ == "__main__":

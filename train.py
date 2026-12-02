@@ -9,10 +9,7 @@ E_theta (model.py) must cancel it, and every state must be a minimum, not a sadd
 kappa the softest curvature of the coarse energy at m (physics.softest_curvature), both averaged over
 the magnet's cells. Batches mix the loops of DATASETS/train, whatever their geometry: every state is
 padded with air to the largest grid (data.StoredStates), which changes nothing in the physics or the
-learned energy. No relaxation is needed to train, except for the optional hold term (--lambda-hold):
-from each truth state, at its own field, --hold-steps BB steps of the coarse model (the last
---hold-grad-steps backpropagated), adding lambda_hold * mean(1 - cos(m_relaxed, m)), so that
-relaxations keep the truth states rather than drifting off to another one. Every --val-every epochs, and at the last epoch, the
+learned energy. No relaxation is needed to train. Every --val-every epochs, and at the last epoch, the
 same loss is measured on DATASETS/valid; the weights with the lowest validation loss are model.pt.
 Rollouts of whole loops are separate: `rollout.py RUN --split test`.
 
@@ -35,7 +32,7 @@ from torch.utils.data import DataLoader
 from data import MAX_DM, StoredStates
 from datagen import Ms
 from model import WallEnergy
-from physics import DEVICE, KD, effective_field, relax_unrolled, softest_curvature, tangent
+from physics import DEVICE, KD, effective_field, softest_curvature, tangent
 from rollout import coarse_terms
 
 WARMUP_STEPS = 100
@@ -47,36 +44,22 @@ def torque_loss(model, demag_field, exchange_field, m, h_ext, mask):
     return (tangent(m, h) ** 2).sum(dim=(1, 2, 3, 4)) / mask.sum(dim=(1, 2, 3)) / Ms**2
 
 
-def hold_loss(model, demag_field, exchange_field, m, h_ext, mask, steps, grad_steps):
-    """How far the relaxation carries a truth state away at its own field: mean over the magnet's
-    cells of 1 - cos(m_relaxed, m) after `steps` BB steps, per sample (B,)."""
-    relaxed = relax_unrolled(model, demag_field, exchange_field, m, h_ext, mask, steps, grad_steps)
-    return ((1 - (relaxed * m).sum(-1)) * mask).sum(dim=(1, 2, 3)) / mask.sum(dim=(1, 2, 3))
-
-
-def compute_losses(model, demag_field, exchange_field, batch, weights) -> dict[str, torch.Tensor]:
-    """L = L_torque + lambda_stability * L_stability (+ lambda_hold * L_hold) on one batch, and its parts."""
+def compute_losses(model, demag_field, exchange_field, batch, lambda_stability) -> dict[str, torch.Tensor]:
+    """L = L_torque + lambda * L_stability on one batch, and its parts."""
     m, mask, h_ext = (batch[key].to(DEVICE) for key in ("m", "mask", "h_ext"))
     torque = torque_loss(model, demag_field, exchange_field, m, h_ext, mask).mean()
     kappa = softest_curvature(model, demag_field, exchange_field, m, h_ext, mask) / Ms
     instability = (torch.relu(-kappa) ** 2).mean()
-    losses = {
-        "loss": torque + weights["lambda_stability"] * instability,
+    return {
+        "loss": torque + lambda_stability * instability,
         "torque_loss": torque,
         "instability": instability,
         "unstable_fraction": (kappa < 0).float().mean(),
     }
-    if weights["lambda_hold"] > 0:
-        hold = hold_loss(
-            model, demag_field, exchange_field, m, h_ext, mask, weights["hold_steps"], weights["hold_grad_steps"]
-        ).mean()
-        losses["loss"] = losses["loss"] + weights["lambda_hold"] * hold
-        losses["hold"] = hold
-    return losses
 
 
-def train_step(model, optimizer, scheduler, demag_field, exchange_field, batch, weights):
-    losses = compute_losses(model, demag_field, exchange_field, batch, weights)
+def train_step(model, optimizer, scheduler, demag_field, exchange_field, batch, lambda_stability):
+    losses = compute_losses(model, demag_field, exchange_field, batch, lambda_stability)
     optimizer.zero_grad()
     losses["loss"].backward()
     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -86,10 +69,10 @@ def train_step(model, optimizer, scheduler, demag_field, exchange_field, batch, 
 
 
 @torch.no_grad()  # the model and the curvature switch grad on for their own derivatives
-def validate(model, demag_field, exchange_field, loader, weights) -> dict[str, float]:
+def validate(model, demag_field, exchange_field, loader, lambda_stability) -> dict[str, float]:
     """The losses averaged over the batches of the loader."""
     model.eval()
-    losses = [compute_losses(model, demag_field, exchange_field, batch, weights) for batch in loader]
+    losses = [compute_losses(model, demag_field, exchange_field, batch, lambda_stability) for batch in loader]
     model.train()
     return {name: torch.stack([b[name] for b in losses]).mean().item() for name in losses[0]}
 
@@ -105,9 +88,6 @@ def main():
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--lambda-stability", type=float, default=1.0)
-    parser.add_argument("--lambda-hold", type=float, default=0.0, help="weight of the hold loss (0: off)")
-    parser.add_argument("--hold-steps", type=int, default=500, help="BB steps of the hold relaxation")
-    parser.add_argument("--hold-grad-steps", type=int, default=50, help="of them, the last ones backpropagated")
     parser.add_argument("--max-dm", type=float, default=MAX_DM, help="leave out stored states with a larger dm_max (inf: keep all)")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
@@ -147,21 +127,18 @@ def main():
         milestones=[WARMUP_STEPS],
     )
 
-    weights = {
-        key: getattr(args, key) for key in ("lambda_stability", "lambda_hold", "hold_steps", "hold_grad_steps")
-    }
     log = []
     best_val, best_epoch = math.inf, None
     for epoch in range(1, args.epochs + 1):
         train = [
-            train_step(model, optimizer, scheduler, *train_terms, batch, weights)
+            train_step(model, optimizer, scheduler, *train_terms, batch, args.lambda_stability)
             for batch in train_loader
         ]
         entry = {"epoch": epoch, "lr": scheduler.get_last_lr()[0]}
         entry |= {f"train_{name}": torch.stack([t[name] for t in train]).mean().item() for name in train[0]}
 
         if epoch % args.val_every == 0 or epoch == args.epochs:
-            val = validate(model, *valid_terms, valid_loader, weights)
+            val = validate(model, *valid_terms, valid_loader, args.lambda_stability)
             entry |= {f"val_{name}": value for name, value in val.items()}
             if val["loss"] < best_val:  # NaN never counts as best
                 best_val, best_epoch = val["loss"], epoch

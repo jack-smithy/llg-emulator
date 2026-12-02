@@ -231,7 +231,8 @@ class _OrientedConv3d(PhysicsConv3d):
     """A PhysicsConv3d that convolves with its weight in the 48 orientations of the cube
     (oriented_weight, defined by the subclass), so it has 48 times out_channels output channels.
     In eval mode the oriented weight is built once and kept, as a relaxation evaluates it thousands
-    of times: call eval() again after loading weights."""
+    of times: call eval() again after loading weights. In train mode it is built at every call,
+    unless keep_weight() was called: see there."""
 
     kept: Tensor | None = None
 
@@ -249,9 +250,15 @@ class _OrientedConv3d(PhysicsConv3d):
         self.kept = None  # the weight may change
         return super().train(mode)
 
+    def keep_weight(self) -> None:
+        """Build the oriented weight now and use it until the next keep_weight() or train()/eval(),
+        with its graph when gradients are on: for training through a relaxation, which evaluates the
+        network thousands of times per optimizer step (call it again after every step)."""
+        self.kept = self.oriented_weight()
+
     def forward(self, x: Tensor) -> Tensor:
         if self.training:
-            weight = self.oriented_weight()
+            weight = self.oriented_weight() if self.kept is None else self.kept
         else:
             if self.kept is None or self.kept.dtype != self.weight.dtype or self.kept.device != self.weight.device:
                 self.kept = self.oriented_weight().detach()

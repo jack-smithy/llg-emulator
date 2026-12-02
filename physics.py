@@ -15,6 +15,7 @@ from magnumnp.common import Mesh, State
 from magnumnp.common.constants import mu_0
 from magnumnp.field_terms import DemagField as _DemagField
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 from datagen import Ms
 
@@ -177,69 +178,62 @@ def relax(
     h_ext: Tensor,
     mask: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """magnum.np's MinimizerBB.minimize, batched: relaxed m and converged (B,).
+    """magnum.np's MinimizerBB.minimize, batched: relaxed m and converged (B,). Without gradients; see
+    relax_differentiable for the iteration itself."""
+    return relax_differentiable(model, demag_field, exchange_field, m, h_ext, mask)
+
+
+def relax_differentiable(
+    model,
+    demag_field,
+    exchange_field,
+    m: Tensor,
+    h_ext: Tensor,
+    mask: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """relax(), keeping the graph of every step when gradients are on, so that a loss on the relaxed
+    state backpropagates through the whole path. Each step is checkpointed: memory grows with the
+    number of steps times the size of m, and backward evaluates every field once more.
 
     Barzilai-Borwein steps until every sample's max |m x (m x h)| is below DM_TOL, at most
     MAX_RELAX_STEPS. Unlike MinimizerBB, the first step is TAU_START, and a BB step that is undefined
-    (0/0, once a sample has stopped moving in float32) falls back to TAU_START.
+    (0/0, once a sample has stopped moving in float32) falls back to TAU_START. The step sizes and the
+    convergence test are not differentiated: they choose the path, the gradient follows it.
     """
     dims = (1, 2, 3, 4)
+
+    def field(m):
+        # with gradients, each step keeps only its m; the field's graph is recomputed in backward
+        if torch.is_grad_enabled():
+            return checkpoint(
+                effective_field, model, demag_field, exchange_field, m, h_ext, mask, use_reentrant=False
+            )
+        return effective_field(model, demag_field, exchange_field, m, h_ext, mask)
+
     tau = torch.full((m.shape[0], 1, 1, 1), TAU_START, device=m.device)
     # padded cells: m = 0 and h = 0, so no torque, and the update leaves them at 0
-    h = effective_field(model, demag_field, exchange_field, m, h_ext, mask)
+    h = field(m)
     torque = torch.linalg.cross(m, torch.linalg.cross(m, h))
     for i in range(MAX_RELAX_STEPS):
-        converged = torque.abs().amax(dims) < DM_TOL
+        converged = torque.detach().abs().amax(dims) < DM_TOL
         if converged.all():
             break
         # samples that have converged stay where they are
         m_new = torch.where(
             converged[:, None, None, None, None], m, midpoint(m, h, tau)
         )
-        h = effective_field(model, demag_field, exchange_field, m_new, h_ext, mask)
+        h = field(m_new)
         torque_new = torch.linalg.cross(m_new, torch.linalg.cross(m_new, h))
-        s, y = m_new - m, torque_new - torque
-        if i % 2 == 0:
-            tau = (s * s).sum(dims) / (s * y).sum(dims)
-        else:
-            tau = (s * y).sum(dims) / (y * y).sum(dims)
-        tau = torch.where(torch.isfinite(tau), tau, TAU_START)
-        tau = tau.abs().clamp(TAU_MIN, TAU_MAX)[:, None, None, None]
-        m, torque = m_new, torque_new
-    return m, torque.abs().amax(dims) < DM_TOL
-
-
-def relax_unrolled(
-    model,
-    demag_field,
-    exchange_field,
-    m: Tensor,
-    h_ext: Tensor,
-    mask: Tensor | None,
-    steps: int,
-    grad_steps: int,
-) -> Tensor:
-    """steps BB steps of relax() from m, the last grad_steps of them differentiable in theta (truncated
-    backpropagation; the step sizes tau are detached). No convergence stop except per sample, as in relax()."""
-    dims = (1, 2, 3, 4)
-    differentiable = torch.is_grad_enabled()
-    tau = torch.full((m.shape[0], 1, 1, 1), TAU_START, device=m.device)
-    with torch.no_grad():
-        h = effective_field(model, demag_field, exchange_field, m, h_ext, mask)
-    for i in range(steps):
-        if differentiable and i >= steps - grad_steps:  # the field again, with its graph in theta and m
-            h = effective_field(model, demag_field, exchange_field, m, h_ext, mask)
-        torque = torch.linalg.cross(m, torch.linalg.cross(m, h))
-        converged = torque.detach().abs().amax(dims) < DM_TOL
-        m_new = torch.where(converged[:, None, None, None, None], m, midpoint(m, h, tau))
-        with torch.no_grad():  # the next field and BB step size, as in relax()
-            h = effective_field(model, demag_field, exchange_field, m_new, h_ext, mask)
-            torque_new = torch.linalg.cross(m_new, torch.linalg.cross(m_new, h))
+        with torch.no_grad():
             s, y = m_new - m, torque_new - torque
-            tau = (s * s).sum(dims) / (s * y).sum(dims) if i % 2 == 0 else (s * y).sum(dims) / (y * y).sum(dims)
-            tau = torch.where(torch.isfinite(tau), tau, TAU_START).abs().clamp(TAU_MIN, TAU_MAX)[:, None, None, None]
-        m = m_new
-    return m
+            if i % 2 == 0:
+                tau = (s * s).sum(dims) / (s * y).sum(dims)
+            else:
+                tau = (s * y).sum(dims) / (y * y).sum(dims)
+            tau = torch.where(torch.isfinite(tau), tau, TAU_START)
+            tau = tau.abs().clamp(TAU_MIN, TAU_MAX)[:, None, None, None]
+        m, torque = m_new, torque_new
+    return m, torque.detach().abs().amax(dims) < DM_TOL
 
 
 def lanczos_softest(apply_A, v0: Tensor, n_steps: int) -> Tensor:
