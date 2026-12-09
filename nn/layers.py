@@ -90,14 +90,23 @@ class PhysicsConvTranspose3d(nn.ConvTranspose3d):
         groups: int = 1,
         bias: bool = True,
         zero_bias_init: bool = False,
-        boundary_mode: BoundaryMode = BoundaryMode.NEUMANN,
+        boundary_mode: BoundaryMode = BoundaryMode.AIRBOX,
         device=None,
         dtype=None,
     ) -> None:
         """
-        Thin wrapper around torch's Conv3d which handles BCs in the padding
+        Thin wrapper around torch's ConvTranspose3d: the padding of the matching PhysicsConv3d, and
+        an output grid of stride times the input grid
         """
         padding_mode, padding = _padding(boundary_mode, kernel_size, dilation)
+        assert padding_mode == "zeros", (
+            "torch's ConvTranspose3d pads with zeros only: AIRBOX or DIRICHLET"
+        )
+        # with this padding the output grid is (n - 1) * stride + 1 + output_padding
+        if isinstance(stride, int):
+            output_padding = stride - 1
+        else:
+            output_padding = (stride[0] - 1, stride[1] - 1, stride[2] - 1)
 
         super().__init__(
             in_channels=in_channels,
@@ -105,6 +114,7 @@ class PhysicsConvTranspose3d(nn.ConvTranspose3d):
             kernel_size=kernel_size,
             stride=stride,
             padding=padding,
+            output_padding=output_padding,
             dilation=dilation,
             groups=groups,
             bias=bias,
@@ -221,29 +231,29 @@ class ResidualLayerTranspose3d(nn.Module):
         groups: int = 1,
         bias: bool = True,
         zero_bias_init: bool = False,
-        boundary_mode: BoundaryMode = BoundaryMode.NEUMANN,
+        boundary_mode: BoundaryMode = BoundaryMode.AIRBOX,
         use_norm=False,
         activation: Activation = nn.functional.gelu,
     ):
+        """ResidualLayer3d with transposed convolutions: stride multiplies the grid."""
         super().__init__()
-        # stride 1: conv1 alone upsamples, as the bypass does
         self.conv1 = PhysicsConvTranspose3d(
             in_channels=in_channels,
             out_channels=out_channels,
             kernel_size=kernel_size,
-            stride=1,
+            stride=stride,
             dilation=dilation,
             groups=groups,
             bias=bias,
             zero_bias_init=zero_bias_init,
             boundary_mode=boundary_mode,
         )
-
+        # stride 1: conv1 alone upsamples, as the bypass does
         self.conv2 = PhysicsConvTranspose3d(
             in_channels=out_channels,
             out_channels=out_channels,
             kernel_size=kernel_size,
-            stride=stride,
+            stride=1,
             dilation=dilation,
             groups=groups,
             bias=bias,
@@ -260,20 +270,19 @@ class ResidualLayerTranspose3d(nn.Module):
 
         if in_channels == out_channels and stride == 1:
             self.bypass_conv = nn.Identity()
-        else:  # match the channels and the downsampling of the main path
-            self.bypass_conv = PointwiseLinearConv3d(
-                in_channels=in_channels,
-                out_channels=out_channels,
-                bias=False,
-                stride=stride,
+        else:  # match the channels and the upsampling of the main path
+            self.bypass_conv = nn.Sequential(
+                nn.Upsample(scale_factor=stride, mode="nearest"),
+                PointwiseLinearConv3d(
+                    in_channels=in_channels, out_channels=out_channels, bias=False
+                ),
             )
 
         self.activation = activation
 
     def forward(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
-        """mask (B, 1, X, Y, Z), 1 inside the domain and 0 in padding (stride 1 only): the padded
-        cells are zeroed after every activation, so a padded domain gives the same result as the
-        domain alone with zero (AIRBOX) padding."""
+        """mask (B, 1, X, Y, Z) on the output grid, 1 inside the domain and 0 in padding: the padded
+        cells are zeroed after every activation."""
         skip = x
         x = self.conv1(x)
         x = self.norm1(x)
@@ -285,19 +294,3 @@ class ResidualLayerTranspose3d(nn.Module):
         skip = self.bypass_conv(skip)
         x = self.activation(x + skip)
         return x if mask is None else x * mask
-
-
-class ConditionalNorm2d(nn.Module):
-    """Normalize without learned affine params, then apply scale/shift predicted from cond."""
-
-    def __init__(self, num_channels, cond_dim, num_groups=8):
-        super().__init__()
-        self.norm = nn.GroupNorm(num_groups, num_channels, affine=False)
-        self.to_gamma_beta = nn.Linear(cond_dim, 2 * num_channels)
-
-    def forward(self, x, cond):
-        # x: (B, C, H, W), cond: (B, cond_dim)
-        gamma, beta = self.to_gamma_beta(cond).chunk(2, dim=1)
-        gamma = gamma[:, :, None, None]
-        beta = beta[:, :, None, None]
-        return (1 + gamma) * self.norm(x) + beta

@@ -4,6 +4,7 @@ dx, fine_dx, Ms, A, axis; optionally dm_max (T,), the solver's last |dm/dt| per 
 geometries, so loops can have different grids, but every loop has the same stored cell size. On the
 coarse grid every cell is block-averaged by a factor and renormalised to |m| = 1."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 import h5py
@@ -39,17 +40,28 @@ def coarsen(m: Tensor, factor: int) -> Tensor:
     return F.normalize(m, dim=-1)
 
 
-def random_symmetry(m: Tensor, h_ext: Tensor) -> tuple[Tensor, Tensor]:
-    """One of the 16 symmetries of a cuboid magnet, drawn at random and applied to a whole window:
-    m (T, X, Y, Z, 3), h_ext (T, 3). The grid is mirrored along any of x, y, z with that component of
-    m and h_ext reversed, and m and h_ext are reversed together. Demag, exchange and Zeeman energy
-    keep their value under each, and the truth was relaxed by a minimiser (no precession), so the
-    transformed window is as valid a sweep as the stored one."""
-    mirrored = torch.rand(3) < 0.5  # along x, y, z
-    reverse = -1.0 if torch.rand(()) < 0.5 else 1.0
-    signs = reverse * torch.where(mirrored, -1.0, 1.0)  # (3,) per component
-    m = m.flip(dims=[axis + 1 for axis in range(3) if mirrored[axis]])
-    return m * signs, h_ext * signs
+def random_field_symmetry(sample: dict[str, Tensor]) -> dict[str, Tensor]:
+    """A transform for StoredStates: a random symmetry of the magnet that leaves the window's applied
+    field as it is, so that the result is another valid sweep at the same fields.
+
+    Mirroring the grid along an axis reverses that component of m and of the field, and reversing m
+    and the field together is a symmetry too. So the axes along which the field has a component are
+    mirrored together or not at all, with a reversal that restores the field, and every other axis is
+    mirrored on its own. For an in-plane field that is one of four: nothing, the mirror in z, the
+    rotation by 180 degrees about z, the inversion. Demag, exchange and Zeeman energy keep their
+    value under each, and the truth was relaxed by a minimiser (no precession)."""
+    m, mask, h_ext = sample["m"], sample["mask"], sample["h_ext"]  # (T, 3, X, Y, Z), (X, Y, Z), (T, 3)
+    along = (h_ext != 0).any(dim=0)  # (3,) the components the field has
+    mirrored = torch.rand(3) < 0.5  # x, y, z
+    mirrored[along] = torch.rand(()) < 0.5
+    reverse = mirrored[along].any()
+    signs = torch.where(mirrored != reverse, -1.0, 1.0)  # (3,) per component of m, +1 along the field
+    axes = mirrored.nonzero().flatten().tolist()
+    return {
+        "m": m.flip(dims=[axis + 2 for axis in axes]) * signs[:, None, None, None],
+        "mask": mask.flip(dims=axes),  # the padding moves with the magnet
+        "h_ext": h_ext,
+    }
 
 
 class StoredStates(Dataset):
@@ -58,8 +70,8 @@ class StoredStates(Dataset):
     can mix geometries. A sample: {"m": (steps + 1, 3, X, Y, Z), "mask": (X, Y, Z), 1 in the magnet
     and 0 in the padding, "h_ext": (steps + 1, 3) [A/m]}: the relaxed fine states of steps
     t ... t + steps at their applied fields, each relaxed from the one before. Windows with a stored
-    dm_max above max_dm in any state are left out. With augment, every sample is turned by a random
-    symmetry of the magnet (random_symmetry)."""
+    dm_max above max_dm in any state are left out. transform is applied to every sample, as in
+    torchvision's datasets (random_field_symmetry for training)."""
 
     def __init__(
         self,
@@ -68,11 +80,11 @@ class StoredStates(Dataset):
         factor: int,
         steps: int = 1,
         max_dm: float = MAX_DM,
-        augment: bool = False,
+        transform: Callable[[dict[str, Tensor]], dict[str, Tensor]] | None = None,
     ):
         self.factor = factor
         self.steps = steps
-        self.augment = augment
+        self.transform = transform
         self.states = []  # (file, step t): the window of steps t ... t + steps
         shapes, dxs = [], []
         for path in loop_files(datasets, split):
@@ -105,12 +117,11 @@ class StoredStates(Dataset):
             path=path, t=slice(t, t + self.steps + 1), device=None
         )
         m = coarsen(m, self.factor)
-        if self.augment:
-            m, h_ext = random_symmetry(m, h_ext)
         px, py, pz = [p - k for p, k in zip(self.shape, m.shape[1:4])]
         mask = F.pad(torch.ones(m.shape[1:4]), (0, pz, 0, py, 0, px))
         m = F.pad(m, (0, 0, 0, pz, 0, py, 0, px))
-        return {"m": torch.permute(m, (0, 4, 1, 2, 3)), "mask": mask, "h_ext": h_ext}
+        sample = {"m": torch.permute(m, (0, 4, 1, 2, 3)), "mask": mask, "h_ext": h_ext}
+        return sample if self.transform is None else self.transform(sample)
 
 
 def load_fields(

@@ -62,8 +62,9 @@ All compute runs as Slurm jobs (see `/etc/claude-code/CLAUDE.md` for the server 
 ```sh
 # next-state model at 100 nm, overfitting one loop (datasets-loop12: train = valid = G1_loop_12)
 python train.py ns12_unroll8 --datasets datasets-loop12 --epochs 3000 --val-every 100 --unroll 8
-# next-state model on the full dataset: 64 channels, dilated blocks that see the whole magnet
-python train.py ns_dil64_aug --epochs 100 --val-every 4 --unroll 8 --hidden-channels 64 --dilations 1 2 4 8 4 2 1 --lr 3e-4 --augment
+# next-state model on the restricted dataset: 64 channels, dilated blocks that see the whole magnet,
+# every train window turned by a random symmetry that keeps its field
+python train.py ns_restricted_aug --datasets datasets-restricted --epochs 100 --val-every 4 --unroll 8 --hidden-channels 64 --dilations 1 2 4 8 4 2 1 --lr 3e-4 --augment
 
 # coarse physics (coarse LLG) on the test loops, with states, for comparison
 python rollout.py --coarsen 2 --split test --states

@@ -1,1 +1,1 @@
-from .arch import ResNet3d
+from .arch import LocalNO3d, ResNet3d, UNet3d

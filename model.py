@@ -15,9 +15,19 @@ from magnumnp.common.constants import mu_0
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from nn.arch import ResNet3d
+from nn.arch import LocalNO3d, ResNet3d, UNet3d
 
 H_SCALE = 0.2 / mu_0  # [A/m] the largest applied field of the stored loops (200 mT)
+N_MODES = (
+    16,
+    8,
+    4,
+)  # LocalNO: Fourier modes along x, y, z, 40 % of the restricted magnets' 40 x 20 x 8 cells
+UNET_LEVELS = (
+    1,
+    2,
+    4,
+)  # UNet: channels per level in units of hidden_channels; 2 halvings fit 40 x 20 x 8
 
 
 class NextState(nn.Module):
@@ -28,20 +38,50 @@ class NextState(nn.Module):
     convolutions with dilation d sees 2 d cells further in every direction, so each cell sees
     2 * sum(dilations) cells. The default sees 4 cells; (1, 2, 4, 8, 4, 2, 1) sees 44 cells, more than
     the longest training magnet (40 cells at 100 nm). The zero projection makes the untrained model the
-    identity, m_next = m."""
+    identity, m_next = m.
 
-    def __init__(self, hidden_channels: int = 32, dilations: tuple[int, ...] = (1, 1)):
+    network replaces the ResNet3d, with hidden_channels its width and dilations not used:
+    "unet" is nn.arch.UNet3d, the same residual blocks on three grids (hidden_channels, twice and four
+    times as many channels on the grid halved once and twice; it sees 32 cells); "localno" is neuralop's
+    LocalNO (nn.arch.LocalNO3d), Fourier layers that see the whole grid next to finite-difference
+    convolutions."""
+
+    def __init__(
+        self,
+        hidden_channels: int = 32,
+        dilations: tuple[int, ...] = (1, 1),
+        network: str = "resnet",
+    ):
         super().__init__()
-        self.cnn = ResNet3d(
-            in_channels=6,
-            hidden_channels=hidden_channels,
-            out_channels=3,
-            dilations=dilations,
-            kernel_size=3,
-            activation=F.gelu,
-            use_norm=False,
-            zero_projection_layer=True,
-        )
+        if network == "localno":
+            self.cnn = LocalNO3d(
+                in_channels=6,
+                hidden_channels=hidden_channels,
+                out_channels=3,
+                n_modes=N_MODES,
+                zero_projection_layer=True,
+            )
+        elif network == "unet":
+            self.cnn = UNet3d(
+                in_channels=6,
+                hidden_channels=[k * hidden_channels for k in UNET_LEVELS],
+                out_channels=3,
+                kernel_size=3,
+                activation=F.gelu,
+                use_norm=False,
+                zero_projection_layer=True,
+            )
+        else:
+            self.cnn = ResNet3d(
+                in_channels=6,
+                hidden_channels=hidden_channels,
+                out_channels=3,
+                dilations=dilations,
+                kernel_size=3,
+                activation=F.gelu,
+                use_norm=False,
+                zero_projection_layer=True,
+            )
 
     def forward(
         self, m: Tensor, h_ext_next: Tensor, mask: Tensor | None = None
@@ -61,7 +101,11 @@ class NextState(nn.Module):
 def load_next_state(run_dir: Path, device) -> NextState:
     """The trained NextState of a train.py run, results/RUN/{args.json, model.pt}, in eval mode."""
     args = json.loads((run_dir / "args.json").read_text())
-    # runs before 2026-12-03 have no size in their args: the default network
-    model = NextState(args.get("hidden_channels", 32), args.get("dilations", (1, 1)))
+    # older runs lack some of these arguments: the defaults are the network they were trained with
+    model = NextState(
+        args.get("hidden_channels", 32),
+        args.get("dilations", (1, 1)),
+        args.get("network", "resnet"),
+    )
     model.load_state_dict(torch.load(run_dir / "model.pt", map_location=device))
     return model.to(device).eval()

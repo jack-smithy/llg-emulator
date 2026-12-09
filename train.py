@@ -9,16 +9,17 @@ own states m'[t + k] = model(m'[t + k - 1], h[t + k]), m'[t] = m[t], and
 over the windows of consecutive stored states of DATASETS/train (data.StoredStates); --unroll 1 is
 one-step training, every step from the truth. All stored states are used, also the ones the solver did
 not relax (stored dm_max above data.MAX_DM): they sit where the loop switches, and a rollout has to
-pass through them. With --augment every train window is turned by a random one of the 16 symmetries of
-the magnet (data.random_symmetry). The training steps run the network in bfloat16 (torch.autocast), the valid rollouts
-in float32. Every --val-every epochs, and at the last epoch, every loop of DATASETS/valid is
-rolled out from its first state with the model's own states; the weights with the best mean cosine
-between rolled-out and true states are model.pt.
+pass through them. With --augment every train window is turned by a random symmetry of the magnet that
+leaves its applied field as it is (data.random_field_symmetry; the runs before 2026-12-09 drew from all
+16 symmetries, which also turn the field). The training steps run the network in bfloat16
+(torch.autocast), the valid rollouts in float32. Every --val-every epochs, and at the last epoch, every
+loop of DATASETS/valid is rolled out from its first state with the model's own states; the weights with
+the best mean cosine between rolled-out and true states are model.pt.
 
     python train.py RUN --datasets datasets-loop12 --epochs 3000 --val-every 100 --unroll 8    (overfit one loop)
-    python train.py RUN --epochs 100 --val-every 4 --unroll 8 --hidden-channels 64 --dilations 1 2 4 8 4 2 1 --lr 3e-4 --augment
-                                    (the full dataset, a network that sees the whole magnet; at the default
-                                    --lr 1e-3 this network stays at the identity, 128 channels need 1e-4)
+    python train.py RUN --datasets datasets-restricted --epochs 100 --val-every 4 --unroll 8 --hidden-channels 64 --dilations 1 2 4 8 4 2 1 --lr 3e-4 --augment
+                                    (the restricted dataset, a network that sees the whole magnet; at the
+                                    default --lr 1e-3 this network stays at the identity, 128 channels need 1e-4)
     python train.py debug --datasets datasets-debug --epochs 2 --val-every 1        (scripts/train_debug.slrm)
 
 Writes results/RUN/{args.json, log.json (one entry per epoch), model.pt (the best weights)}.
@@ -35,7 +36,7 @@ from torch.nn import functional as F
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torch.utils.data import DataLoader
 
-from data import StoredStates, load_loop, loop_files
+from data import StoredStates, load_loop, loop_files, random_field_symmetry
 from model import NextState
 from physics import DEVICE
 from rollout import cosine_per_step
@@ -105,9 +106,15 @@ def main():
     parser.add_argument(
         "--augment",
         action="store_true",
-        help="a random symmetry of the magnet per train window",
+        help="a random symmetry of the magnet that keeps the field, per train window",
     )
     parser.add_argument("--hidden-channels", type=int, default=32)
+    parser.add_argument(
+        "--network",
+        choices=["resnet", "unet", "localno"],
+        default="resnet",
+        help="unet: nn.arch.UNet3d, localno: neuralop's LocalNO, in place of the ResNet (--dilations is not used)",
+    )
     parser.add_argument(
         "--dilations",
         type=int,
@@ -127,6 +134,12 @@ def main():
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "args.json").write_text(json.dumps(vars(args), indent=1))
 
+    if args.network == "localno":
+        # LocalNO runs in float32 (nn.arch.LocalNO3d): with TF32 convolutions, which physics.py
+        # switches off for the relaxation that training does not use, a step is 2.4x faster
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+
     torch.manual_seed(args.seed)
     train_set = StoredStates(
         args.datasets,
@@ -134,7 +147,7 @@ def main():
         args.coarsen,
         steps=args.unroll,
         max_dm=math.inf,
-        augment=args.augment,
+        transform=random_field_symmetry if args.augment else None,
     )
     train_loader = DataLoader(
         train_set,
@@ -147,7 +160,7 @@ def main():
     )
     print(f"{len(train_set)} train windows padded to {train_set.shape}", flush=True)
 
-    model = NextState(args.hidden_channels, args.dilations).to(DEVICE)
+    model = NextState(args.hidden_channels, args.dilations, args.network).to(DEVICE)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     steps = args.epochs * len(train_loader)
     scheduler = SequentialLR(
