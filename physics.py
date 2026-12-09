@@ -1,5 +1,5 @@
 """Coarse-grid micromagnetics with a batch dimension: demag, exchange, the effective field with a learned
-correction, Barzilai-Borwein relaxation and the softest curvature of the energy on the sphere.
+correction and Barzilai-Borwein relaxation.
 
 All fields are in A/m; m is (B, X, Y, Z, 3) with |m| = 1 per cell; the applied field h_ext is (B, 3).
 mask (B, X, Y, Z) marks the magnet in grids padded with air (data.StoredStates: m = 0 outside), or is
@@ -36,7 +36,6 @@ TAU_MIN, TAU_MAX = 1e-13, 1e-5  # MinimizerBB's step-size bounds
 # first step size: MinimizerBB starts at TAU_MIN, but in float32 such a step moves no cell at all, and
 # the next BB step is then 0/0; 1e-9 reaches the float64 end states (later BB steps: 1e-7..1e-5)
 TAU_START = 1e-9
-N_LANCZOS_STEPS = 40  # Krylov dimension for the softest direction (exact to a few % when it is negative)
 
 
 class DemagField(nn.Module):
@@ -116,11 +115,6 @@ def effective_field(
         + model.field(m, mask)
     )
     return h if mask is None else h * mask[..., None]
-
-
-def tangent(m: Tensor, v: Tensor) -> Tensor:
-    """Project v onto the tangent plane of each cell's unit vector m: v - (m . v) m."""
-    return v - (m * v).sum(-1, keepdim=True) * m
 
 
 def midpoint(m, h, tau):
@@ -234,83 +228,3 @@ def relax_differentiable(
             tau = tau.abs().clamp(TAU_MIN, TAU_MAX)[:, None, None, None]
         m, torque = m_new, torque_new
     return m, torque.detach().abs().amax(dims) < DM_TOL
-
-
-def lanczos_softest(apply_A, v0: Tensor, n_steps: int) -> Tensor:
-    """Ritz vector of the smallest eigenvalue of the symmetric operator apply_A, per sample, from the
-    n_steps Krylov space of v0 (Lanczos with full reorthogonalisation): v0 (B, ...) -> (B, ...)."""
-    basis = v0.new_zeros(v0.shape[0], n_steps, v0[0].numel())
-    projected = v0.new_zeros(v0.shape[0], n_steps, n_steps)  # Q^T A Q, upper triangle
-    q = v0.flatten(1)
-    for j in range(n_steps):
-        q = q / q.norm(dim=1, keepdim=True).clamp_min(1e-30)
-        basis[:, j] = q
-        w = apply_A(q.view_as(v0)).flatten(1)
-        projected[:, : j + 1, j] = torch.einsum("bkn,bn->bk", basis[:, : j + 1], w)
-        for _ in range(2):  # full reorthogonalisation, twice for float32
-            coefficients = torch.einsum("bkn,bn->bk", basis[:, : j + 1], w)
-            w = w - torch.einsum("bkn,bk->bn", basis[:, : j + 1], coefficients)
-        q = w
-    projected = (
-        projected
-        + projected.transpose(1, 2)
-        - torch.diag_embed(projected.diagonal(dim1=1, dim2=2))
-    )
-    _, ritz = torch.linalg.eigh(projected)  # eigenvalues ascending
-    return torch.einsum("bkn,bk->bn", basis, ritz[:, :, 0]).view_as(v0)
-
-
-def softest_curvature(
-    model,
-    demag_field,
-    exchange_field,
-    m: Tensor,
-    h_ext: Tensor,
-    mask: Tensor | None = None,
-) -> Tensor:
-    """kappa (B,) [A/m]: the curvature v.Av / v.v of the coarse energy on the sphere (divided by
-    mu0 Ms V) along its softest tangent direction v at the states m, with
-
-        A v = (m . h_eff) v - P (h_demag(v) + h_exchange(v) + Dh_theta[v]),   P = 1 - m m^T.
-
-    Negative if a state is not a minimum. v comes from Lanczos without gradients; kappa is
-    differentiable in theta when gradients are on. Tangent vectors are 0 in the padding."""
-    create_graph = torch.is_grad_enabled()
-    with torch.enable_grad():
-        m_fixed = m.detach()
-        m = m_fixed.clone().requires_grad_()
-        h_theta = model.field(m, mask)  # graph in m (and in theta when training)
-        h_fixed = (
-            demag_field(m_fixed)
-            + exchange_field(m_fixed, mask)
-            + h_ext[:, None, None, None, :]
-        )
-        m_dot_h = (m_fixed * (h_fixed + h_theta)).sum(-1, keepdim=True)
-        # the tangent planes, and 0 in the padding (where m = 0 and the projection would keep all of v)
-        project = (
-            (lambda v: tangent(m_fixed, v))
-            if mask is None
-            else (lambda v: tangent(m_fixed, v) * mask[..., None])
-        )
-
-        def apply_A(v, keep_graph):
-            v = project(v)
-            (dh_theta,) = torch.autograd.grad(
-                h_theta,
-                m,
-                grad_outputs=v,
-                retain_graph=True,
-                create_graph=keep_graph,
-            )
-            m_dot_h_v = m_dot_h if keep_graph else m_dot_h.detach()
-            return project(
-                m_dot_h_v * v - demag_field(v) - exchange_field(v, mask) - dh_theta
-            )
-
-        v0 = project(torch.randn_like(m_fixed))
-        v = project(
-            lanczos_softest(lambda v: apply_A(v, False), v0, N_LANCZOS_STEPS)
-        ).detach()
-        dims = (1, 2, 3, 4)
-        kappa = (v * apply_A(v, create_graph)).sum(dims) / (v * v).sum(dims)
-    return kappa if create_graph else kappa.detach()

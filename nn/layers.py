@@ -32,7 +32,9 @@ def _padding(
     boundary_mode: BoundaryMode, kernel_size: int, dilation: int | tuple[int, int, int]
 ) -> tuple[PaddingMode, int | tuple[int, int, int]]:
     """Padding mode and width that keep the grid size (at stride 1): dilation * (kernel_size // 2)."""
-    assert kernel_size % 2 == 1, "odd kernel sizes only: even ones need asymmetric padding"
+    assert kernel_size % 2 == 1, (
+        "odd kernel sizes only: even ones need asymmetric padding"
+    )
     if isinstance(dilation, int):
         padding = dilation * (kernel_size // 2)
     else:
@@ -80,8 +82,49 @@ class PhysicsConv3d(nn.Conv3d):
             nn.init.zeros_(self.bias)
 
 
+class PhysicsConvTranspose3d(nn.ConvTranspose3d):
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        stride: int | tuple[int, int, int] = 1,
+        dilation: int | tuple[int, int, int] = 1,
+        groups: int = 1,
+        bias: bool = True,
+        zero_bias_init: bool = False,
+        boundary_mode: BoundaryMode = BoundaryMode.NEUMANN,
+        device=None,
+        dtype=None,
+    ) -> None:
+        """
+        Thin wrapper around torch's Conv3d which handles BCs in the padding
+        """
+        padding_mode, padding = _padding(boundary_mode, kernel_size, dilation)
+
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+            padding_mode=padding_mode,
+            device=device,
+            dtype=dtype,
+        )
+
+        if bias and zero_bias_init:
+            assert self.bias is not None
+            nn.init.zeros_(self.bias)
+
+
 class PointwiseLinearConv3d(nn.Conv3d):
-    def __init__(self, in_channels: int, out_channels: int, bias: bool, stride: int = 1):
+    def __init__(
+        self, in_channels: int, out_channels: int, bias: bool, stride: int = 1
+    ):
         super().__init__(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -120,11 +163,90 @@ class ResidualLayer3d(nn.Module):
             zero_bias_init=zero_bias_init,
             boundary_mode=boundary_mode,
         )
-        self.conv2 = PhysicsConv3d(  # stride 1: conv1 alone downsamples, as the bypass does
-            in_channels=out_channels,
+        self.conv2 = (
+            PhysicsConv3d(  # stride 1: conv1 alone downsamples, as the bypass does
+                in_channels=out_channels,
+                out_channels=out_channels,
+                kernel_size=kernel_size,
+                stride=1,
+                dilation=dilation,
+                groups=groups,
+                bias=bias,
+                zero_bias_init=zero_bias_init,
+                boundary_mode=boundary_mode,
+            )
+        )
+
+        if use_norm:
+            self.norm1 = nn.GroupNorm(num_groups=1, num_channels=out_channels)
+            self.norm2 = nn.GroupNorm(num_groups=1, num_channels=out_channels)
+        else:
+            self.norm1 = nn.Identity()
+            self.norm2 = nn.Identity()
+
+        if in_channels == out_channels and stride == 1:
+            self.bypass_conv = nn.Identity()
+        else:  # match the channels and the downsampling of the main path
+            self.bypass_conv = PointwiseLinearConv3d(
+                in_channels=in_channels,
+                out_channels=out_channels,
+                bias=False,
+                stride=stride,
+            )
+
+        self.activation = activation
+
+    def forward(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
+        """mask (B, 1, X, Y, Z), 1 inside the domain and 0 in padding (stride 1 only): the padded
+        cells are zeroed after every activation, so a padded domain gives the same result as the
+        domain alone with zero (AIRBOX) padding."""
+        skip = x
+        x = self.conv1(x)
+        x = self.norm1(x)
+        x = self.activation(x)
+        if mask is not None:
+            x = x * mask
+        x = self.conv2(x)
+        x = self.norm2(x)
+        skip = self.bypass_conv(skip)
+        x = self.activation(x + skip)
+        return x if mask is None else x * mask
+
+
+class ResidualLayerTranspose3d(nn.Module):
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        stride: int = 1,
+        dilation: int = 1,
+        groups: int = 1,
+        bias: bool = True,
+        zero_bias_init: bool = False,
+        boundary_mode: BoundaryMode = BoundaryMode.NEUMANN,
+        use_norm=False,
+        activation: Activation = nn.functional.gelu,
+    ):
+        super().__init__()
+        # stride 1: conv1 alone upsamples, as the bypass does
+        self.conv1 = PhysicsConvTranspose3d(
+            in_channels=in_channels,
             out_channels=out_channels,
             kernel_size=kernel_size,
             stride=1,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+            zero_bias_init=zero_bias_init,
+            boundary_mode=boundary_mode,
+        )
+
+        self.conv2 = PhysicsConvTranspose3d(
+            in_channels=out_channels,
+            out_channels=out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
             dilation=dilation,
             groups=groups,
             bias=bias,
@@ -143,7 +265,10 @@ class ResidualLayer3d(nn.Module):
             self.bypass_conv = nn.Identity()
         else:  # match the channels and the downsampling of the main path
             self.bypass_conv = PointwiseLinearConv3d(
-                in_channels=in_channels, out_channels=out_channels, bias=False, stride=stride
+                in_channels=in_channels,
+                out_channels=out_channels,
+                bias=False,
+                stride=stride,
             )
 
         self.activation = activation
@@ -167,7 +292,6 @@ class ResidualLayer3d(nn.Module):
 
 def residual_constructor_3d(
     kernel_size: int,
-    stride: int = 1,
     dilation: int = 1,
     groups: int = 1,
     bias: bool = True,
@@ -175,12 +299,12 @@ def residual_constructor_3d(
     boundary_mode: BoundaryMode = BoundaryMode.NEUMANN,
     use_norm: bool = False,
     activation: Activation = nn.functional.gelu,
-) -> Callable[[int, int], ResidualLayer3d]:
-    return lambda i, o: ResidualLayer3d(
+) -> Callable[[int, int, int], ResidualLayer3d]:
+    return lambda i, o, s: ResidualLayer3d(
         in_channels=i,
         out_channels=o,
         kernel_size=kernel_size,
-        stride=stride,
+        stride=s,
         dilation=dilation,
         groups=groups,
         bias=bias,
@@ -215,13 +339,18 @@ CUBE_GROUP = _cube_group()
 CUBE_ORDER = len(CUBE_GROUP)  # 48
 # _INVERSE_TIMES[g, h] is the index of g^-1 h (R^-1 = R^T)
 _INVERSE_TIMES = torch.tensor(
-    [[int((CUBE_GROUP == g.T @ h).all(dim=(1, 2)).nonzero()) for h in CUBE_GROUP] for g in CUBE_GROUP]
+    [
+        [int((CUBE_GROUP == g.T @ h).all(dim=(1, 2)).nonzero()) for h in CUBE_GROUP]
+        for g in CUBE_GROUP
+    ]
 )
 
 
 def turn(field: Tensor, R: Tensor) -> Tensor:
     """(g.f)(x) = f(R^-1 x) on the last three axes, about the grid centre."""
-    source = R.abs().argmax(dim=1).tolist()  # x'_a = +-x_source[a]: new axis a is old axis source[a]
+    source = (
+        R.abs().argmax(dim=1).tolist()
+    )  # x'_a = +-x_source[a]: new axis a is old axis source[a]
     first = field.ndim - 3
     field = field.permute(*range(first), *[first + s for s in source])
     return field.flip([first + a for a in range(3) if R[a, source[a]] < 0])
@@ -260,7 +389,11 @@ class _OrientedConv3d(PhysicsConv3d):
         if self.training:
             weight = self.oriented_weight() if self.kept is None else self.kept
         else:
-            if self.kept is None or self.kept.dtype != self.weight.dtype or self.kept.device != self.weight.device:
+            if (
+                self.kept is None
+                or self.kept.dtype != self.weight.dtype
+                or self.kept.device != self.weight.device
+            ):
                 self.kept = self.oriented_weight().detach()
             weight = self.kept
         # one bias per field, shared by its 48 channels
@@ -289,9 +422,12 @@ class TiedLiftingConv3d(_OrientedConv3d):
     def oriented_weight(self) -> Tensor:
         # (g.w)[a, d] = sum_b R[a, b] w[b, R^-1 d]: turn the stencil, then the components
         oriented = [
-            torch.einsum("ab,fbxyz->faxyz", R, turn(self.weight, R)) for R in CUBE_GROUP.to(self.weight)
+            torch.einsum("ab,fbxyz->faxyz", R, turn(self.weight, R))
+            for R in CUBE_GROUP.to(self.weight)
         ]
-        return torch.stack(oriented, dim=1).flatten(0, 1)  # (out_fields * 48, 3, k, k, k)
+        return torch.stack(oriented, dim=1).flatten(
+            0, 1
+        )  # (out_fields * 48, 3, k, k, k)
 
 
 class TiedConv3d(_OrientedConv3d):
@@ -317,8 +453,12 @@ class TiedConv3d(_OrientedConv3d):
     def oriented_weight(self) -> Tensor:
         # (g.w)[h, d] = w[g^-1 h, R^-1 d]: permute the orientation channels, then turn the stencil
         weight = self.weight.unflatten(1, (-1, CUBE_ORDER))  # (out, in, 48, k, k, k)
-        oriented = [turn(weight[:, :, _INVERSE_TIMES[g]], R) for g, R in enumerate(CUBE_GROUP)]
-        return torch.stack(oriented, dim=1).flatten(2, 3).flatten(0, 1)  # (out * 48, in * 48, k, k, k)
+        oriented = [
+            turn(weight[:, :, _INVERSE_TIMES[g]], R) for g, R in enumerate(CUBE_GROUP)
+        ]
+        return (
+            torch.stack(oriented, dim=1).flatten(2, 3).flatten(0, 1)
+        )  # (out * 48, in * 48, k, k, k)
 
 
 class TiedResidualLayer3d(nn.Module):
@@ -353,7 +493,11 @@ class TiedResidualLayer3d(nn.Module):
             self.bypass_conv = nn.Identity()
         else:  # match the fields of the main path
             self.bypass_conv = TiedConv3d(
-                in_fields=in_fields, out_fields=out_fields, kernel_size=1, bias=False, boundary_mode=boundary_mode
+                in_fields=in_fields,
+                out_fields=out_fields,
+                kernel_size=1,
+                bias=False,
+                boundary_mode=boundary_mode,
             )
 
         self.activation = activation

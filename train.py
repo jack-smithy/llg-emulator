@@ -1,20 +1,25 @@
-"""Train the learned wall energy so that the stored truth states are stable equilibria of the coarse model.
+"""Train a network to predict the next state of a field sweep: m[t + 1] from m[t] and the applied field
+of step t + 1 (model.NextState), with no coarse physics.
 
-Every stored state is a relaxed state of the fine physics at its applied field. On the coarse grid,
-coarse demag + exchange + applied field leave a torque on the block-averaged state; the learned energy
-E_theta (model.py) must cancel it, and every state must be a minimum, not a saddle:
+Training unrolls the model: from a true state m[t] it steps through the next --unroll fields with its
+own states m'[t + k] = model(m'[t + k - 1], h[t + k]), m'[t] = m[t], and
 
-    L = mean |P h_eff(m)|^2 / Ms^2  +  lambda_stability * mean relu(-kappa / Ms)^2,
+    L = mean over k = 1 ... unroll of mean (m'[t + k] - m[t + k])^2
 
-kappa the softest curvature of the coarse energy at m (physics.softest_curvature), both averaged over
-the magnet's cells. Batches mix the loops of DATASETS/train, whatever their geometry: every state is
-padded with air to the largest grid (data.StoredStates), which changes nothing in the physics or the
-learned energy. No relaxation is needed to train. Every --val-every epochs, and at the last epoch, the
-same loss is measured on DATASETS/valid; the weights with the lowest validation loss are model.pt.
-Rollouts of whole loops are separate: `rollout.py RUN --split test`.
+over the windows of consecutive stored states of DATASETS/train (data.StoredStates); --unroll 1 is
+one-step training, every step from the truth. All stored states are used, also the ones the solver did
+not relax (stored dm_max above data.MAX_DM): they sit where the loop switches, and a rollout has to
+pass through them. With --augment every train window is turned by a random one of the 16 symmetries of
+the magnet (data.random_symmetry). The training steps run the network in bfloat16 (torch.autocast), the valid rollouts
+in float32. Every --val-every epochs, and at the last epoch, every loop of DATASETS/valid is
+rolled out from its first state with the model's own states; the weights with the best mean cosine
+between rolled-out and true states are model.pt.
 
-    python train.py RUN --coarsen 2 --epochs 15 --seed 0          (one long job: scripts/train.slrm)
-    python train.py debug --datasets datasets-debug --epochs 2    (a quick check: scripts/train_debug.slrm)
+    python train.py RUN --datasets datasets-loop12 --epochs 3000 --val-every 100 --unroll 8    (overfit one loop)
+    python train.py RUN --epochs 100 --val-every 4 --unroll 8 --hidden-channels 64 --dilations 1 2 4 8 4 2 1 --lr 3e-4 --augment
+                                    (the full dataset, a network that sees the whole magnet; at the default
+                                    --lr 1e-3 this network stays at the identity, 128 channels need 1e-4)
+    python train.py debug --datasets datasets-debug --epochs 2 --val-every 1        (scripts/train_debug.slrm)
 
 Writes results/RUN/{args.json, log.json (one entry per epoch), model.pt (the best weights)}.
 """
@@ -26,55 +31,51 @@ from pathlib import Path
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torch.utils.data import DataLoader
 
-from data import MAX_DM, StoredStates
-from datagen import Ms
-from model import WallEnergy
-from physics import DEVICE, KD, effective_field, softest_curvature, tangent
-from rollout import coarse_terms
+from data import StoredStates, load_loop, loop_files
+from model import NextState
+from physics import DEVICE
+from rollout import cosine_per_step
 
 WARMUP_STEPS = 100
 
 
-def torque_loss(model, demag_field, exchange_field, m, h_ext, mask):
-    """Mean |P h_eff|^2 / Ms^2 over the magnet's cells, per sample (B,)."""
-    h = effective_field(model, demag_field, exchange_field, m, h_ext, mask)
-    return (tangent(m, h) ** 2).sum(dim=(1, 2, 3, 4)) / mask.sum(dim=(1, 2, 3)) / Ms**2
-
-
-def compute_losses(model, demag_field, exchange_field, batch, lambda_stability) -> dict[str, torch.Tensor]:
-    """L = L_torque + lambda * L_stability on one batch, and its parts."""
+def train_step(model, optimizer, scheduler, batch) -> torch.Tensor:
+    # windows of K + 1 states: m (B, K + 1, X, Y, Z, 3), h_ext (B, K + 1, 3)
     m, mask, h_ext = (batch[key].to(DEVICE) for key in ("m", "mask", "h_ext"))
-    torque = torque_loss(model, demag_field, exchange_field, m, h_ext, mask).mean()
-    kappa = softest_curvature(model, demag_field, exchange_field, m, h_ext, mask) / Ms
-    instability = (torch.relu(-kappa) ** 2).mean()
-    return {
-        "loss": torque + lambda_stability * instability,
-        "torque_loss": torque,
-        "instability": instability,
-        "unstable_fraction": (kappa < 0).float().mean(),
-    }
-
-
-def train_step(model, optimizer, scheduler, demag_field, exchange_field, batch, lambda_stability):
-    losses = compute_losses(model, demag_field, exchange_field, batch, lambda_stability)
+    state, loss = m[:, 0], 0.0
+    # bfloat16 inside the network's convolutions: 9x faster than exact float32 (physics.py switches
+    # TF32 off), with a state error of ~3e-3 after 8 steps; states and loss stay float32
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        for k in range(1, m.shape[1]):  # from the true first state on, the model's own states
+            state = model(state, h_ext[:, k], mask)
+            loss = loss + F.mse_loss(state, m[:, k])
+    loss = loss / (m.shape[1] - 1)
     optimizer.zero_grad()
-    losses["loss"].backward()
+    loss.backward()
     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     optimizer.step()
     scheduler.step()
-    return {name: value.detach() for name, value in losses.items()}
+    return loss.detach()
 
 
-@torch.no_grad()  # the model and the curvature switch grad on for their own derivatives
-def validate(model, demag_field, exchange_field, loader, lambda_stability) -> dict[str, float]:
-    """The losses averaged over the batches of the loader."""
+@torch.no_grad()
+def rollout_cosine(model, datasets: str, factor: int) -> float:
+    """Every loop of DATASETS/valid, from its first state through its fields with the model's own
+    states: the mean over loops, steps and cells of cos(m_model, m_truth)."""
     model.eval()
-    losses = [compute_losses(model, demag_field, exchange_field, batch, lambda_stability) for batch in loader]
+    cosines = []
+    for path in loop_files(datasets, "valid"):
+        loop = load_loop(path, factor)
+        states = [loop["m"][0]]
+        for h in loop["fields"][1:]:
+            states.append(model(states[-1][None], h[None])[0])
+        cosines.append(float(cosine_per_step(torch.stack(states), loop["m"]).mean()))
     model.train()
-    return {name: torch.stack([b[name] for b in losses]).mean().item() for name in losses[0]}
+    return sum(cosines) / len(cosines)
 
 
 def main():
@@ -82,13 +83,14 @@ def main():
     parser.add_argument("run", help="run name: writes results/RUN")
     parser.add_argument("--datasets", default="datasets", help="reads DATASETS/{train,valid}")
     parser.add_argument("--coarsen", type=int, default=2)
-    parser.add_argument("--model", choices=["plain", "tied"], default="plain", help="tied: the symmetric TiedResNet3d")
-    parser.add_argument("--epochs", type=int, default=15, help="passes over DATASETS/train (~660 steps each at batch 16)")
-    parser.add_argument("--val-every", type=int, default=4, help="epochs between validation losses")
+    parser.add_argument("--epochs", type=int, default=15, help="passes over DATASETS/train")
+    parser.add_argument("--val-every", type=int, default=4, help="epochs between valid rollouts")
+    parser.add_argument("--unroll", type=int, default=1, help="steps the model is unrolled from a true state")
+    parser.add_argument("--augment", action="store_true", help="a random symmetry of the magnet per train window")
+    parser.add_argument("--hidden-channels", type=int, default=32)
+    parser.add_argument("--dilations", type=int, nargs="+", default=[1, 1], help="one residual block each: a cell sees 2 * sum cells")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--lambda-stability", type=float, default=1.0)
-    parser.add_argument("--max-dm", type=float, default=MAX_DM, help="leave out stored states with a larger dm_max (inf: keep all)")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
@@ -100,22 +102,21 @@ def main():
     (run_dir / "args.json").write_text(json.dumps(vars(args), indent=1))
 
     torch.manual_seed(args.seed)
-    train_set = StoredStates(args.datasets, "train", args.coarsen, args.max_dm)
-    valid_set = StoredStates(args.datasets, "valid", args.coarsen, args.max_dm)
+    train_set = StoredStates(
+        args.datasets, "train", args.coarsen, steps=args.unroll, max_dm=math.inf, augment=args.augment
+    )
     train_loader = DataLoader(
-        train_set, batch_size=args.batch_size, shuffle=True, drop_last=True, num_workers=3, pin_memory=True
+        train_set,
+        batch_size=args.batch_size,
+        shuffle=True,
+        drop_last=True,
+        num_workers=3,
+        pin_memory=True,
+        persistent_workers=True,
     )
-    valid_loader = DataLoader(valid_set, batch_size=args.batch_size, num_workers=3, pin_memory=True)
-    print(
-        f"{len(train_set)} train states padded to {train_set.shape}, "
-        f"{len(valid_set)} valid states padded to {valid_set.shape}",
-        flush=True,
-    )
-    # the two splits can be padded to different grids, but have the same coarse cell size
-    train_terms = coarse_terms(train_set.shape, train_set.dx)
-    valid_terms = coarse_terms(valid_set.shape, valid_set.dx)
+    print(f"{len(train_set)} train windows padded to {train_set.shape}", flush=True)
 
-    model = WallEnergy(Kd=KD, V=math.prod(train_set.dx), Ms=Ms, tied=args.model == "tied").to(DEVICE)
+    model = NextState(args.hidden_channels, args.dilations).to(DEVICE)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     steps = args.epochs * len(train_loader)
     scheduler = SequentialLR(
@@ -128,20 +129,15 @@ def main():
     )
 
     log = []
-    best_val, best_epoch = math.inf, None
+    best_cosine, best_epoch = -1.0, None
     for epoch in range(1, args.epochs + 1):
-        train = [
-            train_step(model, optimizer, scheduler, *train_terms, batch, args.lambda_stability)
-            for batch in train_loader
-        ]
-        entry = {"epoch": epoch, "lr": scheduler.get_last_lr()[0]}
-        entry |= {f"train_{name}": torch.stack([t[name] for t in train]).mean().item() for name in train[0]}
+        losses = [train_step(model, optimizer, scheduler, batch) for batch in train_loader]
+        entry = {"epoch": epoch, "lr": scheduler.get_last_lr()[0], "train_loss": torch.stack(losses).mean().item()}
 
         if epoch % args.val_every == 0 or epoch == args.epochs:
-            val = validate(model, *valid_terms, valid_loader, args.lambda_stability)
-            entry |= {f"val_{name}": value for name, value in val.items()}
-            if val["loss"] < best_val:  # NaN never counts as best
-                best_val, best_epoch = val["loss"], epoch
+            entry["rollout_cosine"] = rollout_cosine(model, args.datasets, args.coarsen)
+            if entry["rollout_cosine"] > best_cosine:
+                best_cosine, best_epoch = entry["rollout_cosine"], epoch
                 torch.save(model.state_dict(), run_dir / "model.pt")
             entry["best_epoch"] = best_epoch
 
@@ -149,10 +145,7 @@ def main():
         print(entry, flush=True)
         (run_dir / "log.json").write_text(json.dumps(log, indent=1))
 
-    if best_epoch is None:  # every validation loss was NaN: keep the last weights rather than none
-        print("no finite validation loss: model.pt holds the last weights", flush=True)
-        torch.save(model.state_dict(), run_dir / "model.pt")
-    print(f"best weights at epoch {best_epoch}: validation loss {best_val:.4g}", flush=True)
+    print(f"best weights at epoch {best_epoch}: rollout cosine {best_cosine:.4f}", flush=True)
 
 
 if __name__ == "__main__":

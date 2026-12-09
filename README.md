@@ -46,11 +46,11 @@ All compute runs as Slurm jobs (see `/etc/claude-code/CLAUDE.md` for the server 
 | File | What |
 |---|---|
 | `datagen.py` | truth data: 10 nm quasi-static loops of one geometry (`G1`-`G6`, `C`), stored as 50 nm averages in `datasets/<geometry>/{train,valid,test}/loop_NN.h5` (`CLUSTER_DATAGEN.md`) |
-| `physics.py` | coarse demag, exchange, effective field, batched Barzilai-Borwein relaxation, softest curvature |
-| `model.py` | the learned energy `WallEnergy`, its density a `ResNet3d` |
+| `physics.py` | coarse demag, exchange, effective field, batched Barzilai-Borwein relaxation |
+| `model.py` | the learned energy `WallEnergy`, its density a `ResNet3d`; `NextState`, a `ResNet3d` that predicts the next state directly, without the coarse physics |
 | `nn/` | the network library: `layers.py` (convolutions with boundary modes, residual blocks with a padding mask), `arch.py` (`ResNet3d`) |
-| `data.py` | coarse grid, coarsening, `StoredStates` (every stored state, padded with air to the largest grid so batches mix geometries), loading loops |
-| `train.py` | training on `data.GEOMETRIES`: torque + stability, then valid and test rollouts |
+| `data.py` | coarse grid, coarsening, `StoredStates` (every window of consecutive stored states, padded with air to the largest grid so batches mix geometries), loading loops |
+| `train.py` | next-state training (branch `next-state`): `NextState` unrolled over windows of consecutive stored states, weights chosen by valid rollouts. The energy training (torque + stability) is in git history |
 | `rollout.py` | whole-loop rollouts and loop errors of a run or of coarse physics |
 | `maxwell.py` | Maxwell M(H) solver (float64) |
 | `experiments/loops/loops.py` | loop plots and videos on the truth: truth, coarse, learned, Maxwell |
@@ -60,8 +60,10 @@ All compute runs as Slurm jobs (see `/etc/claude-code/CLAUDE.md` for the server 
 ## Workflow
 
 ```sh
-# train at 100 nm on data.GEOMETRIES (G1, G2, G3), one long job
-sbatch -J g123_s0 scripts/train.slrm g123_s0 --coarsen 2 --steps 10000 --seed 0
+# next-state model at 100 nm, overfitting one loop (datasets-loop12: train = valid = G1_loop_12)
+python train.py ns12_unroll8 --datasets datasets-loop12 --epochs 3000 --val-every 100 --unroll 8
+# next-state model on the full dataset: 64 channels, dilated blocks that see the whole magnet
+python train.py ns_dil64_aug --epochs 100 --val-every 4 --unroll 8 --hidden-channels 64 --dilations 1 2 4 8 4 2 1 --lr 3e-4 --augment
 
 # test rollouts with states, coarse physics for comparison, Maxwell, plots and videos
 python rollout.py g123_s0 --split test --states

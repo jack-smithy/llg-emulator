@@ -2,7 +2,7 @@
 #SBATCH --gres=gpu:a100:1
 #SBATCH -o logs/%x-%j.out
 # Several train.py runs in one A100 job, one after another, one quoted argument per run:
-#   sbatch $(gto-offhours --flags) -t 12:00:00 -J NAME scripts/pack.slrm "RUN1 --lr 3e-4" "RUN2 --model tied"
+#   sbatch $(gto-offhours --flags) -t 12:00:00 -J NAME scripts/pack.slrm "RUN1 --lr 3e-4" "RUN2 --seed 1"
 # Each run logs to logs/RUN-JOBID.out; a failed run does not stop the next, but fails the job.
 # One after another, not in parallel: one run already keeps an A100 busy (3 at once: 3.25x slower each).
 

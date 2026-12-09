@@ -16,7 +16,7 @@ from torch.utils.data import Dataset
 
 from physics import DEVICE
 
-MAX_DM = 100  # StoredStates keeps the states whose stored dm_max (the solver's last step) is at most this
+MAX_DM = 100  # StoredStates keeps the windows whose stored dm_max (the solver's last step) is at most this
 
 
 def loop_files(datasets: str | Path, split: str) -> list[Path]:
@@ -37,22 +37,43 @@ def coarsen(m: Tensor, factor: int) -> Tensor:
     return F.normalize(m, dim=-1)
 
 
-class StoredStates(Dataset):
-    """Every stored state of every loop of a split, on the coarse grid, padded with m = 0 at the
-    high-index ends to the largest grid among them, so that batches can mix geometries. A sample:
-    {"m": (X, Y, Z, 3), "mask": (X, Y, Z), 1 in the magnet and 0 in the padding, "h_ext": (3,) [A/m]},
-    the relaxed fine state at its applied field. States with a stored dm_max above max_dm are left out."""
+def random_symmetry(m: Tensor, h_ext: Tensor) -> tuple[Tensor, Tensor]:
+    """One of the 16 symmetries of a cuboid magnet, drawn at random and applied to a whole window:
+    m (T, X, Y, Z, 3), h_ext (T, 3). The grid is mirrored along any of x, y, z with that component of
+    m and h_ext reversed, and m and h_ext are reversed together. Demag, exchange and Zeeman energy
+    keep their value under each, and the truth was relaxed by a minimiser (no precession), so the
+    transformed window is as valid a sweep as the stored one."""
+    mirrored = torch.rand(3) < 0.5  # along x, y, z
+    reverse = -1.0 if torch.rand(()) < 0.5 else 1.0
+    signs = reverse * torch.where(mirrored, -1.0, 1.0)  # (3,) per component
+    m = m.flip(dims=[axis + 1 for axis in range(3) if mirrored[axis]])
+    return m * signs, h_ext * signs
 
-    def __init__(self, datasets: str | Path, split: str, factor: int, max_dm: float = MAX_DM):
+
+class StoredStates(Dataset):
+    """Every window of steps + 1 consecutive stored states of every loop of a split, on the coarse
+    grid, padded with m = 0 at the high-index ends to the largest grid among them, so that batches
+    can mix geometries. A sample: {"m": (steps + 1, X, Y, Z, 3), "mask": (X, Y, Z), 1 in the magnet
+    and 0 in the padding, "h_ext": (steps + 1, 3) [A/m]}: the relaxed fine states of steps
+    t ... t + steps at their applied fields, each relaxed from the one before. Windows with a stored
+    dm_max above max_dm in any state are left out. With augment, every sample is turned by a random
+    symmetry of the magnet (random_symmetry)."""
+
+    def __init__(
+        self, datasets: str | Path, split: str, factor: int, steps: int = 1, max_dm: float = MAX_DM, augment: bool = False
+    ):
         self.factor = factor
-        self.states = []  # (file, step)
+        self.steps = steps
+        self.augment = augment
+        self.states = []  # (file, step t): the window of steps t ... t + steps
         shapes, dxs = [], []
         for path in loop_files(datasets, split):
             with h5py.File(path) as f:
-                steps = range(f["m"].shape[0])  # type: ignore
+                relaxed = np.ones(f["m"].shape[0], bool)  # type: ignore
                 if "dm_max" in f:  # skip the states the solver did not relax
-                    steps = np.flatnonzero(f["dm_max"][:] <= max_dm)  # type: ignore
-            self.states += [(path, int(t)) for t in steps]
+                    relaxed = f["dm_max"][:] <= max_dm  # type: ignore
+            windows = np.lib.stride_tricks.sliding_window_view(relaxed, steps + 1)  # (T - steps, steps + 1)
+            self.states += [(path, int(t)) for t in np.flatnonzero(windows.all(axis=1))]
             n, dx = coarse_grid(path, factor)
             shapes.append(n)
             dxs.append(dx)
@@ -67,11 +88,13 @@ class StoredStates(Dataset):
 
     def __getitem__(self, index):
         path, t = self.states[index]
-        # one state: (X, Y, Z, 3), (3,)
-        m, h_ext, _ = load_fields(path=path, t=t, device=None)
-        m = coarsen(m[None], self.factor)[0]
-        px, py, pz = [p - k for p, k in zip(self.shape, m.shape[:3])]
-        mask = F.pad(torch.ones(m.shape[:3]), (0, pz, 0, py, 0, px))
+        # the states of steps t ... t + steps: (steps + 1, X, Y, Z, 3), (steps + 1, 3)
+        m, h_ext, _ = load_fields(path=path, t=slice(t, t + self.steps + 1), device=None)
+        m = coarsen(m, self.factor)
+        if self.augment:
+            m, h_ext = random_symmetry(m, h_ext)
+        px, py, pz = [p - k for p, k in zip(self.shape, m.shape[1:4])]
+        mask = F.pad(torch.ones(m.shape[1:4]), (0, pz, 0, py, 0, px))
         m = F.pad(m, (0, 0, 0, pz, 0, py, 0, px))
         return {"m": m, "mask": mask, "h_ext": h_ext}
 
