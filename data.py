@@ -27,7 +27,9 @@ def coarse_grid(path: Path, factor: int) -> tuple[list[int], list[float]]:
     """Cells and cell size [m] of a loop's grid after block-averaging the stored data by factor."""
     with h5py.File(path) as f:
         n, dx = list(f["m"].shape[1:4]), float(f.attrs["dx"])  # type: ignore
-    assert all(k % factor == 0 for k in n), f"{factor} does not divide the stored grid {n} of {path}"
+    assert all(k % factor == 0 for k in n), (
+        f"{factor} does not divide the stored grid {n} of {path}"
+    )
     return [k // factor for k in n], [dx * factor] * 3
 
 
@@ -53,14 +55,20 @@ def random_symmetry(m: Tensor, h_ext: Tensor) -> tuple[Tensor, Tensor]:
 class StoredStates(Dataset):
     """Every window of steps + 1 consecutive stored states of every loop of a split, on the coarse
     grid, padded with m = 0 at the high-index ends to the largest grid among them, so that batches
-    can mix geometries. A sample: {"m": (steps + 1, X, Y, Z, 3), "mask": (X, Y, Z), 1 in the magnet
+    can mix geometries. A sample: {"m": (steps + 1, 3, X, Y, Z), "mask": (X, Y, Z), 1 in the magnet
     and 0 in the padding, "h_ext": (steps + 1, 3) [A/m]}: the relaxed fine states of steps
     t ... t + steps at their applied fields, each relaxed from the one before. Windows with a stored
     dm_max above max_dm in any state are left out. With augment, every sample is turned by a random
     symmetry of the magnet (random_symmetry)."""
 
     def __init__(
-        self, datasets: str | Path, split: str, factor: int, steps: int = 1, max_dm: float = MAX_DM, augment: bool = False
+        self,
+        datasets: str | Path,
+        split: str,
+        factor: int,
+        steps: int = 1,
+        max_dm: float = MAX_DM,
+        augment: bool = False,
     ):
         self.factor = factor
         self.steps = steps
@@ -72,7 +80,9 @@ class StoredStates(Dataset):
                 relaxed = np.ones(f["m"].shape[0], bool)  # type: ignore
                 if "dm_max" in f:  # skip the states the solver did not relax
                     relaxed = f["dm_max"][:] <= max_dm  # type: ignore
-            windows = np.lib.stride_tricks.sliding_window_view(relaxed, steps + 1)  # (T - steps, steps + 1)
+            windows = np.lib.stride_tricks.sliding_window_view(
+                relaxed, steps + 1
+            )  # (T - steps, steps + 1)
             self.states += [(path, int(t)) for t in np.flatnonzero(windows.all(axis=1))]
             n, dx = coarse_grid(path, factor)
             shapes.append(n)
@@ -80,7 +90,9 @@ class StoredStates(Dataset):
         assert self.states, f"no loops in {Path(datasets, split)}"
 
         self.shape = np.max(shapes, axis=0).tolist()
-        assert all(np.allclose(d, dxs[0], rtol=1e-9) for d in dxs), "the loops have different cell sizes"  # up to float rounding
+        assert all(np.allclose(d, dxs[0], rtol=1e-9) for d in dxs), (
+            "the loops have different cell sizes"
+        )  # up to float rounding
         self.dx = dxs[0]  # coarse cell size [m] along x, y, z
 
     def __len__(self):
@@ -89,17 +101,21 @@ class StoredStates(Dataset):
     def __getitem__(self, index):
         path, t = self.states[index]
         # the states of steps t ... t + steps: (steps + 1, X, Y, Z, 3), (steps + 1, 3)
-        m, h_ext, _ = load_fields(path=path, t=slice(t, t + self.steps + 1), device=None)
+        m, h_ext, _ = load_fields(
+            path=path, t=slice(t, t + self.steps + 1), device=None
+        )
         m = coarsen(m, self.factor)
         if self.augment:
             m, h_ext = random_symmetry(m, h_ext)
         px, py, pz = [p - k for p, k in zip(self.shape, m.shape[1:4])]
         mask = F.pad(torch.ones(m.shape[1:4]), (0, pz, 0, py, 0, px))
         m = F.pad(m, (0, 0, 0, pz, 0, py, 0, px))
-        return {"m": m, "mask": mask, "h_ext": h_ext}
+        return {"m": torch.permute(m, (0, 4, 1, 2, 3)), "mask": mask, "h_ext": h_ext}
 
 
-def load_fields(path: str | Path, t: int | slice, device) -> tuple[Tensor, Tensor, np.ndarray]:
+def load_fields(
+    path: str | Path, t: int | slice, device
+) -> tuple[Tensor, Tensor, np.ndarray]:
     """The stored m and applied field h_ext [A/m] at step(s) t, and the loop's field axis (3,).
     t an int: m (X, Y, Z, 3), h_ext (3,); t a slice: m (T, X, Y, Z, 3), h_ext (T, 3). float32, as
     the model: a float64 field would turn m float64 in the relaxation."""

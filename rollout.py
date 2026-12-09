@@ -1,24 +1,22 @@
-"""Whole hysteresis loops on the coarse grid: each field step relaxed from the model's own previous state,
-compared with the stored truth. Errors can accumulate and switching can happen at the wrong field.
+"""Whole hysteresis loops of coarse physics (coarse LLG) on the coarse grid: each field step relaxed from
+the previous relaxed state, compared with the stored truth. Errors can accumulate and switching can
+happen at the wrong field.
 
-    python rollout.py RUN [--split test] [--states]                     a trained run (results/RUN)
-    python rollout.py coarse --coarsen 2 [--split test] [--states]      coarse physics alone
-    python rollout.py RUN|coarse ... --next-state NEXT                  predicted, then relaxed
+    python rollout.py [--datasets datasets] [--coarsen 2] [--split test] [--states]
+    python rollout.py ... --next-state RUN        predicted by RUN's network, then relaxed
 
-With --next-state, the network of the train.py run NEXT (model.NextState) predicts every state from
-the previous one, and RUN's energy (or coarse physics) relaxes that prediction instead of the previous
-state; the report is then results/NEXT/rollout_<split>_relaxed_<RUN>.json.
+With --next-state, the network of the train.py run RUN (model.NextState) predicts every state from the
+previous one, and coarse physics relaxes that prediction instead of the previous state.
 
-All read the loops of <datasets>/<split> (--datasets, default the run's). Writes
-results/RUN/rollout_<split>.json (loop error per loop: mean |<m>_model - <m>_truth| along the field
-axis, per geometry, the prefix of the loop's file name, and their mean) and, with --states,
-results/RUN/rollout_<split>.npz with every coarse state; coarse physics writes to
-results/coarse_<cell size>nm/.
+Reads the loops of <datasets>/<split>. Writes results/coarse_<cell size>nm/rollout_<split>.json (per
+loop the loop error, mean |<m>_model - <m>_truth| along the field axis, and the cosine to the truth;
+their means per geometry, the prefix of the loop's file name, and overall) and, with --states,
+rollout_<split>.npz with every coarse state. With --next-state the files are
+results/RUN/rollout_<split>_relaxed_coarse.{json,npz}.
 """
 
 import argparse
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -26,8 +24,8 @@ import torch
 
 from data import coarse_grid, load_loop, loop_files
 from datagen import A, Ms
-from model import LegacyWallEnergy, WallEnergy, load_next_state
-from physics import DEVICE, KD, DemagField, ExchangeField, NoCorrection, relax
+from model import load_next_state
+from physics import DEVICE, DemagField, ExchangeField, NoCorrection, relax
 
 
 def coarse_terms(n: list[int], dx: list[float]) -> tuple[DemagField, ExchangeField]:
@@ -38,17 +36,19 @@ def coarse_terms(n: list[int], dx: list[float]) -> tuple[DemagField, ExchangeFie
 
 
 def rollout(
-    model, demag_field, exchange_field, m0: torch.Tensor, fields: torch.Tensor, next_state=None
+    demag_field, exchange_field, m0: torch.Tensor, fields: torch.Tensor, next_state=None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Relax step by step from m0 (X, Y, Z, 3) through fields (T, 3): states (T, X, Y, Z, 3), converged (T,).
-    next_state: a model.NextState whose prediction is relaxed at every step, not the previous state."""
+    """Relax coarse physics step by step from m0 (X, Y, Z, 3) through fields (T, 3): states
+    (T, X, Y, Z, 3), converged (T,). next_state: a model.NextState whose prediction is relaxed at
+    every step, not the previous state."""
+    coarse = NoCorrection()
     states, converged = [m0], [True]
     m = m0[None]
     for h in fields[1:]:
         if next_state is not None:
-            with torch.no_grad():
-                m = next_state(m, h[None])
-        m, ok = relax(model, demag_field, exchange_field, m, h[None])
+            with torch.no_grad():  # the network works on (B, 3, X, Y, Z)
+                m = next_state(m.permute(0, 4, 1, 2, 3), h[None]).permute(0, 2, 3, 4, 1).contiguous()
+        m, ok = relax(coarse, demag_field, exchange_field, m, h[None])
         states.append(m[0])
         converged.append(bool(ok[0]))
     return torch.stack(states), torch.tensor(converged)
@@ -67,7 +67,7 @@ def mean_along(states: torch.Tensor, axis: np.ndarray) -> np.ndarray:
 
 
 def evaluate(
-    model, datasets: str | Path, factor: int, split: str, keep_states: bool = False, next_state=None
+    datasets: str | Path, factor: int, split: str, keep_states: bool = False, next_state=None
 ) -> tuple[dict, dict]:
     """Roll out every loop of the split: a report (loop errors, cosines, convergence, the curves) and,
     with keep_states, the states as float16 arrays keyed by loop. Per loop, loop_error is the mean
@@ -84,7 +84,7 @@ def evaluate(
         demag_field, exchange_field = terms[tuple(n)]
         loop = load_loop(path, factor)
         predicted, converged = rollout(
-            model, demag_field, exchange_field, loop["m"][0], loop["fields"], next_state
+            demag_field, exchange_field, loop["m"][0], loop["fields"], next_state
         )
         truth_curve = mean_along(loop["m"], loop["axis"])
         model_curve = mean_along(predicted, loop["axis"])
@@ -111,31 +111,12 @@ def evaluate(
     return report, states
 
 
-def load_run(run_dir: Path) -> tuple[WallEnergy | LegacyWallEnergy, dict]:
-    """A trained run's model (model.pt) and its arguments (args.json); runs marked "legacy" in
-    args.json load into the pre-refactor network."""
-    args = json.loads((run_dir / "args.json").read_text())
-    _, dx = coarse_grid(loop_files(args["datasets"], "train")[0], args["coarsen"])
-    if args.get("legacy"):
-        model = LegacyWallEnergy(Kd=KD, V=math.prod(dx), Ms=Ms)
-    else:
-        model = WallEnergy(Kd=KD, V=math.prod(dx), Ms=Ms, tied=args.get("model") == "tied")
-    model = model.to(DEVICE)
-    model.load_state_dict(torch.load(run_dir / "model.pt", map_location=DEVICE))
-    return model.eval(), args
-
-
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
-        "run", help="a run name under results/, or 'coarse' for coarse physics alone"
-    )
-    parser.add_argument("--datasets", help="default: the run's; for coarse: datasets")
-    parser.add_argument(
-        "--coarsen", type=int, help="needed for coarse; default: the run's"
-    )
+    parser.add_argument("--datasets", default="datasets", help="reads DATASETS/<split>")
+    parser.add_argument("--coarsen", type=int, default=2)
     parser.add_argument("--split", default="test")
     parser.add_argument(
         "--states", action="store_true", help="also save every rolled-out state"
@@ -143,29 +124,17 @@ def main():
     parser.add_argument("--next-state", help="a train.py run: relax its network's predictions")
     args = parser.parse_args()
 
-    if args.run == "coarse":
-        assert args.coarsen is not None, "coarse physics needs --coarsen"
-        model, factor = NoCorrection(), args.coarsen
-        datasets = args.datasets or "datasets"
-        _, dx = coarse_grid(loop_files(datasets, args.split)[0], factor)
-        run_dir = Path("results", f"coarse_{dx[0] * 1e9:.0f}nm")
-    else:
-        run_dir = Path("results", args.run)
-        model, run_args = load_run(run_dir)
-        factor = args.coarsen or run_args["coarsen"]
-        datasets = args.datasets or run_args["datasets"]
-    name, next_state = f"rollout_{args.split}", None
+    _, dx = coarse_grid(loop_files(args.datasets, args.split)[0], args.coarsen)
+    run_dir, name, next_state = Path("results", f"coarse_{dx[0] * 1e9:.0f}nm"), f"rollout_{args.split}", None
     if args.next_state:
-        run_dir, name = Path("results", args.next_state), f"{name}_relaxed_{args.run}"
+        run_dir, name = Path("results", args.next_state), f"{name}_relaxed_coarse"
         next_state = load_next_state(run_dir, DEVICE)
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    report, states = evaluate(model, datasets, factor, args.split, args.states, next_state)
+    report, states = evaluate(args.datasets, args.coarsen, args.split, args.states, next_state)
     (run_dir / f"{name}.json").write_text(json.dumps(report))
     if args.states:
-        np.savez(
-            run_dir / f"{name}.npz", **states,
-        )
+        np.savez(run_dir / f"{name}.npz", **states)
     print({k: round(v, 4) for k, v in report.items() if k != "loops"})
 
 

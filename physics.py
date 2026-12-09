@@ -17,8 +17,6 @@ from magnumnp.field_terms import DemagField as _DemagField
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from datagen import Ms
-
 # importing magnum.np makes float64 on the GPU torch's default; the model, the loader (pin_memory)
 # and the demag kernel need torch's usual float32 on the CPU
 torch.set_default_dtype(torch.float32)
@@ -29,7 +27,6 @@ torch.backends.cudnn.allow_tf32 = False
 magnumnp.set_log_level(logging.WARNING)
 
 DEVICE = torch.device("cuda")
-KD = 0.5 * mu_0 * Ms**2  # [J/m^3] scale of the learned energy density
 DM_TOL = 10  # [A/m] torque tolerance of the relaxation, as datagen.py's --dm-tol
 MAX_RELAX_STEPS = 2000  # relaxation stops earlier at DM_TOL
 TAU_MIN, TAU_MAX = 1e-13, 1e-5  # MinimizerBB's step-size bounds

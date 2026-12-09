@@ -47,11 +47,11 @@ All compute runs as Slurm jobs (see `/etc/claude-code/CLAUDE.md` for the server 
 |---|---|
 | `datagen.py` | truth data: 10 nm quasi-static loops of one geometry (`G1`-`G6`, `C`), stored as 50 nm averages in `datasets/<geometry>/{train,valid,test}/loop_NN.h5` (`CLUSTER_DATAGEN.md`) |
 | `physics.py` | coarse demag, exchange, effective field, batched Barzilai-Borwein relaxation |
-| `model.py` | the learned energy `WallEnergy`, its density a `ResNet3d`; `NextState`, a `ResNet3d` that predicts the next state directly, without the coarse physics |
+| `model.py` | `NextState`, a `ResNet3d` that predicts the next state directly, without the coarse physics. The learned energy (`WallEnergy`) is in git history |
 | `nn/` | the network library: `layers.py` (convolutions with boundary modes, residual blocks with a padding mask), `arch.py` (`ResNet3d`) |
 | `data.py` | coarse grid, coarsening, `StoredStates` (every window of consecutive stored states, padded with air to the largest grid so batches mix geometries), loading loops |
 | `train.py` | next-state training (branch `next-state`): `NextState` unrolled over windows of consecutive stored states, weights chosen by valid rollouts. The energy training (torque + stability) is in git history |
-| `rollout.py` | whole-loop rollouts and loop errors of a run or of coarse physics |
+| `rollout.py` | whole-loop rollouts and loop errors of coarse physics, optionally relaxing a `NextState` run's predictions |
 | `maxwell.py` | Maxwell M(H) solver (float64) |
 | `experiments/loops/loops.py` | loop plots and videos on the truth: truth, coarse, learned, Maxwell |
 | `experiments/big_domain/` | rollouts on big plates (up to ~100 M cells) against Maxwell, plots, videos |
@@ -65,18 +65,8 @@ python train.py ns12_unroll8 --datasets datasets-loop12 --epochs 3000 --val-ever
 # next-state model on the full dataset: 64 channels, dilated blocks that see the whole magnet
 python train.py ns_dil64_aug --epochs 100 --val-every 4 --unroll 8 --hidden-channels 64 --dilations 1 2 4 8 4 2 1 --lr 3e-4 --augment
 
-# test rollouts with states, coarse physics for comparison, Maxwell, plots and videos
-python rollout.py g123_s0 --split test --states
-python rollout.py coarse --coarsen 2 --split test --states
-python experiments/loops/loops.py maxwell G1 G2 G3 --split test
-python experiments/loops/loops.py plot g123_s0
-python experiments/loops/loops.py movies g123_s0
-
-# big plates, as thick as the training geometries
-python experiments/big_domain/big_domain.py rollout --model g123_s0 --n 1000 500 4 --axis y --start zero --n-fields 21
-python experiments/big_domain/big_domain.py rollout --model coarse --dx 100 --n 1000 500 4 --axis y --start zero --n-fields 21
-python experiments/big_domain/big_domain.py maxwell --dx 100 --n 1000 500 4 --axis y
-python experiments/big_domain/plot_big_domain.py loops g123_s0
+# coarse physics (coarse LLG) on the test loops, with states, for comparison
+python rollout.py --coarsen 2 --split test --states
 ```
 
 ## Data format

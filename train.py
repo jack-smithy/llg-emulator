@@ -44,13 +44,15 @@ WARMUP_STEPS = 100
 
 
 def train_step(model, optimizer, scheduler, batch) -> torch.Tensor:
-    # windows of K + 1 states: m (B, K + 1, X, Y, Z, 3), h_ext (B, K + 1, 3)
+    # windows of K + 1 states: m (B, K + 1, 3, X, Y, Z), h_ext (B, K + 1, 3)
     m, mask, h_ext = (batch[key].to(DEVICE) for key in ("m", "mask", "h_ext"))
     state, loss = m[:, 0], 0.0
     # bfloat16 inside the network's convolutions: 9x faster than exact float32 (physics.py switches
     # TF32 off), with a state error of ~3e-3 after 8 steps; states and loss stay float32
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        for k in range(1, m.shape[1]):  # from the true first state on, the model's own states
+        for k in range(
+            1, m.shape[1]
+        ):  # from the true first state on, the model's own states
             state = model(state, h_ext[:, k], mask)
             loss = loss + F.mse_loss(state, m[:, k])
     loss = loss / (m.shape[1] - 1)
@@ -69,26 +71,50 @@ def rollout_cosine(model, datasets: str, factor: int) -> float:
     model.eval()
     cosines = []
     for path in loop_files(datasets, "valid"):
-        loop = load_loop(path, factor)
-        states = [loop["m"][0]]
+        loop = load_loop(path, factor)  # (T, X, Y, Z, 3); the network works on (3, X, Y, Z)
+        states = [loop["m"][0].permute(3, 0, 1, 2)]
         for h in loop["fields"][1:]:
             states.append(model(states[-1][None], h[None])[0])
-        cosines.append(float(cosine_per_step(torch.stack(states), loop["m"]).mean()))
+        states = torch.stack(states).permute(0, 2, 3, 4, 1)
+        cosines.append(float(cosine_per_step(states, loop["m"]).mean()))
     model.train()
     return sum(cosines) / len(cosines)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("run", help="run name: writes results/RUN")
-    parser.add_argument("--datasets", default="datasets", help="reads DATASETS/{train,valid}")
+    parser.add_argument(
+        "--datasets", default="datasets", help="reads DATASETS/{train,valid}"
+    )
     parser.add_argument("--coarsen", type=int, default=2)
-    parser.add_argument("--epochs", type=int, default=15, help="passes over DATASETS/train")
-    parser.add_argument("--val-every", type=int, default=4, help="epochs between valid rollouts")
-    parser.add_argument("--unroll", type=int, default=1, help="steps the model is unrolled from a true state")
-    parser.add_argument("--augment", action="store_true", help="a random symmetry of the magnet per train window")
+    parser.add_argument(
+        "--epochs", type=int, default=15, help="passes over DATASETS/train"
+    )
+    parser.add_argument(
+        "--val-every", type=int, default=4, help="epochs between valid rollouts"
+    )
+    parser.add_argument(
+        "--unroll",
+        type=int,
+        default=1,
+        help="steps the model is unrolled from a true state",
+    )
+    parser.add_argument(
+        "--augment",
+        action="store_true",
+        help="a random symmetry of the magnet per train window",
+    )
     parser.add_argument("--hidden-channels", type=int, default=32)
-    parser.add_argument("--dilations", type=int, nargs="+", default=[1, 1], help="one residual block each: a cell sees 2 * sum cells")
+    parser.add_argument(
+        "--dilations",
+        type=int,
+        nargs="+",
+        default=[1, 1],
+        help="one residual block each: a cell sees 2 * sum cells",
+    )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=0)
@@ -103,7 +129,12 @@ def main():
 
     torch.manual_seed(args.seed)
     train_set = StoredStates(
-        args.datasets, "train", args.coarsen, steps=args.unroll, max_dm=math.inf, augment=args.augment
+        args.datasets,
+        "train",
+        args.coarsen,
+        steps=args.unroll,
+        max_dm=math.inf,
+        augment=args.augment,
     )
     train_loader = DataLoader(
         train_set,
@@ -131,8 +162,14 @@ def main():
     log = []
     best_cosine, best_epoch = -1.0, None
     for epoch in range(1, args.epochs + 1):
-        losses = [train_step(model, optimizer, scheduler, batch) for batch in train_loader]
-        entry = {"epoch": epoch, "lr": scheduler.get_last_lr()[0], "train_loss": torch.stack(losses).mean().item()}
+        losses = [
+            train_step(model, optimizer, scheduler, batch) for batch in train_loader
+        ]
+        entry = {
+            "epoch": epoch,
+            "lr": scheduler.get_last_lr()[0],
+            "train_loss": torch.stack(losses).mean().item(),
+        }
 
         if epoch % args.val_every == 0 or epoch == args.epochs:
             entry["rollout_cosine"] = rollout_cosine(model, args.datasets, args.coarsen)
@@ -145,7 +182,10 @@ def main():
         print(entry, flush=True)
         (run_dir / "log.json").write_text(json.dumps(log, indent=1))
 
-    print(f"best weights at epoch {best_epoch}: rollout cosine {best_cosine:.4f}", flush=True)
+    print(
+        f"best weights at epoch {best_epoch}: rollout cosine {best_cosine:.4f}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
